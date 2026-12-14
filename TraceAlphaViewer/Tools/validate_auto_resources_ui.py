@@ -138,18 +138,24 @@ class PerformancePanelTests(unittest.TestCase):
                     store = session.open_store(session.directory/'store')
                     panel = DiagnosticPanel(app, [], frames=store, load_session=session)
                     panel.pack()
-                    panel._start_report()
-                    directory = panel._report_directory
-                    task = panel._report_task
-                    if wait_for_report:
-                        deadline = time.monotonic() + 20
-                        while panel._report_task is not None and time.monotonic() < deadline:
-                            app.update()
-                            time.sleep(.005)
-                        self.assertIsNone(panel._report_task)
-                        self.assertTrue(panel._report_path.is_file())
-                        self.assertTrue(panel._report_retained)
-                        retained_path = panel._report_path
+                    def start_in_test_directory(mode, **arguments):
+                        if mode == 'retain_report':
+                            arguments['output_dir'] = str(session.directory / 'retained')
+                        return LoadingSession.start(session, mode, **arguments)
+
+                    with patch.object(session, 'start', side_effect=start_in_test_directory):
+                        panel._start_report()
+                        directory = panel._report_directory
+                        task = panel._report_task
+                        if wait_for_report:
+                            deadline = time.monotonic() + 20
+                            while panel._report_task is not None and time.monotonic() < deadline:
+                                app.update()
+                                time.sleep(.005)
+                            self.assertIsNone(panel._report_task)
+                            self.assertTrue(panel._report_path.is_file())
+                            self.assertTrue(panel._report_retained)
+                            retained_path = panel._report_path
                     panel.destroy()
                     if wait_for_report:
                         self.assertTrue(retained_path.is_file())

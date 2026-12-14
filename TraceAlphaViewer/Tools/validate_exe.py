@@ -144,16 +144,16 @@ def main():
                 from Tools.benchmark_loading import reference_with_health_observations
                 from Models.robot_drain import read_trace_origin
                 from Models.folder_catalog import read_source_identity
+                from Models.omega_analysis import analyze_rangements
                 report_frames = reference_with_health_observations(expected_frames, expected_diagnostics, read_trace_origin(path))
                 assert report_frames.health_observations == frames.health_observations, 'Metriques radar differentes dans le .exe'
                 identity = read_source_identity(path)
                 assert frames.source_metadata.get('identity') == identity, 'Identite de source differente dans le .exe'
-                report_frames.source_metadata = {'identity': identity}
-                expected = build_report_payload(expected_diagnostics, frames=report_frames,
-                                                trace_period=frames.trace_period)
+                expected = build_report_payload(expected_diagnostics, frames=frames,
+                    trace_period=frames.trace_period, robot_outcomes=analyze_rangements([frames.source_metadata]))
                 payload.pop('generated_at', None)
                 expected.pop('generated_at', None)
-                assert payload == expected, 'Rapport different du code source'
+                assert payload == json.loads(json.dumps(expected)), 'Rapport different du code source'
                 from Models.measurement_analysis import analyze_measurements, reference_page
                 expected_page = reference_page(analyze_measurements(expected_frames), 'length', 'over')
                 result = receive(session.start('measurement_references', store=str(frames.directory),

@@ -7,36 +7,63 @@ import os
 from pathlib import Path
 import re
 
-_BASE = re.compile(r"\b(BASEALPHA(?:2)?_[^\\/:*?\"<>|\r\n']*?\.MDB|BASEFIC[^\\/:*?\"<>|\r\n']*?\.MDB)\b", re.I)
+_BASE = re.compile(
+    r"\bouverture[ \t]+de[ \t]+la[ \t]+base[ \t]+[\"']?(?:[^\"'\r\n]*?[\\/])?"
+    r"(BASEALPHA1_[^\\/:*?\"<>|\r\n']+?\.MDB)\b"
+    r"|\b(BASEALPHA(?:2)?_[^\\/:*?\"<>|\r\n']*?\.MDB|BASEFIC[^\\/:*?\"<>|\r\n']*?\.MDB)\b",
+    re.I,
+)
 _STAMP = re.compile(r'^\s*[*L ]?\s*(\d{1,2})\|(\d{2}):(\d{2}):(\d{2})\.(\d+)')
 _DATE = re.compile(r'\ble\s+(\d{2}/\d{2}/\d{4})', re.I)
 _NUMBER = re.compile(r'^BASEALPHA(?:2)?_#?(?:\d{4}\.)?(\d+)\.MDB$')
 _IGNORED = {'.trace_work', '.git', 'node_modules', '.venv', '__pycache__', 'target', '.next'}
 
 
+def _read_bases(text, alpha, pharmacy):
+    for legacy, modern in _BASE.findall(text):
+        name = (legacy or modern).upper()
+        (alpha if name.startswith('BASEALPHA') else pharmacy).add(name)
+
+
 def identity_from_bases(alpha, pharmacy):
     alpha, pharmacy = {name.upper() for name in alpha}, {name.upper() for name in pharmacy}
-    if len(alpha) != 1 or len(pharmacy) != 1:
+    if len(alpha) != 1 or len(pharmacy) > 1:
         return None
-    a, p = next(iter(alpha)), next(iter(pharmacy))
+    a, p = next(iter(alpha)), next(iter(pharmacy), None)
+    declared = re.sub(r'^[\d_-]+', '', p[7:-4]).title() if p else ''
+    if a.startswith('BASEALPHA1_'):
+        legacy = a[len('BASEALPHA1_'):-4].strip().title()
+        if not any(char.isalpha() for char in legacy) or (p and declared != legacy):
+            return None
+        return {'alpha_database': a, 'pharmacy_database': p, 'alpha_number': None, 'pharmacy': legacy}
+    if p is None:
+        return None
     number = _NUMBER.match(a)
     return {'alpha_database': a, 'pharmacy_database': p,
             'alpha_number': number[1] if number else None,
-            'pharmacy': re.sub(r'^[\d_-]+', '', p[7:-4]).title() or p}
+            'pharmacy': declared or p}
 
 
 def read_source_identity(path):
     alpha, pharmacy = set(), set()
-    with Path(path).open(encoding='latin-1') as stream:
-        for text in stream:
-            if 'BASE' not in text.upper():
-                continue
-            for name in _BASE.findall(text):
-                (alpha if name.upper().startswith('BASEALPHA') else pharmacy).add(name)
+    with Path(path).open('rb') as stream:
+        while block := stream.read(1024 * 1024):
+            # Garder les lignes entières, avec la même regex Latin-1 qu'au catalogue.
+            if not block.endswith(b'\n'):
+                block += stream.readline()
+            folded = block.lower()
+            position = folded.find(b'base')
+            while position >= 0:
+                start = block.rfind(b'\n', 0, position) + 1
+                end = block.find(b'\n', position)
+                if end == -1:
+                    end = len(block)
+                _read_bases(block[start:end].decode('latin-1'), alpha, pharmacy)
+                position = folded.find(b'base', end + 1)
     return identity_from_bases(alpha, pharmacy)
 
 
-def scan_source(path):
+def scan_source(path, cancel_check=None):
     alpha, pharmacy, headers = set(), set(), []
     date = first = last = pending = None
     invalid = False
@@ -45,12 +72,13 @@ def scan_source(path):
     with path.open('rb') as stream:
         stat = os.fstat(stream.fileno())
         for raw in stream:
+            if cancel_check is not None and lines % 4096 == 0:
+                cancel_check()
             lines += 1
             size += len(raw)
             digest.update(raw)
             text = raw.decode('latin-1')
-            for name in _BASE.findall(text):
-                (alpha if name.upper().startswith('BASEALPHA') else pharmacy).add(name.upper())
+            _read_bases(text, alpha, pharmacy)
             if 'OUVERTURE DE LA TRACE' in text.upper() or 'ATION DE LA TRACE' in text.upper():
                 found = _DATE.search(text)
                 if found:
@@ -104,6 +132,8 @@ def scan_source(path):
 
 
 def catalog_folder(directory, progress=None):
+    from Models.omega_analysis import looks_like_omega
+
     root = Path(directory).resolve()
     if not root.is_dir():
         raise OSError('Dossier de traces inaccessible')
@@ -115,7 +145,7 @@ def catalog_folder(directory, progress=None):
         paths.extend(Path(parent) / name for name in files if Path(name).suffix.casefold() in {'.old', '.txt'})
     for index, path in enumerate(sorted(paths, key=lambda p: str(p).casefold())):
         try:
-            source = scan_source(path)
+            source = None if looks_like_omega(path, include_permanent=True) else scan_source(path)
             if source:
                 sources.append(source)
         except OSError as exc:

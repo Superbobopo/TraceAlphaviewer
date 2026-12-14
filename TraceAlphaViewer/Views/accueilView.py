@@ -9,16 +9,17 @@ import time
 import tkinter as tk
 from queue import Empty
 from pathlib import Path
-from tkinter import filedialog
 
 import customtkinter as ctk
 
 from Models.folder_report import FolderReport, TraceReportEntry
 from Models.loading_client import LoadingSession
 from Models.loading_progress import PHASES, ProgressTracker, VIEW_SEGMENT
+from Models.report_storage import desktop_reports_dir
 from Models.state import MachineEvent, MachineState
 from Views.BaseView import BaseView
 from Widgets.ui_theme import UI_COLORS
+from Widgets.windows_trace_dialog import ask_trace_path
 
 
 PROJECT_ROOT = (Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False)
@@ -34,6 +35,17 @@ TRACE_DIRS = (
     PROJECT_ROOT.parent / 'donneesSource',
     PROJECT_ROOT.parent / 'donn\u00e9esSource',
 )
+
+
+def _trace_dialog_directory() -> Path:
+    """Retrouve le dossier de traces sur le Bureau Windows réel."""
+    try:
+        directory = desktop_reports_dir().parent / 'trace alpha'
+        if directory.is_dir():
+            return directory
+    except OSError:
+        pass
+    return PROJECT_ROOT
 
 
 def _find_trace_files() -> list[Path]:
@@ -74,8 +86,10 @@ class AccueilView(BaseView):
     def show(self) -> None:
         super().show()
         self._build()
+        self._install_file_receiver()
 
     def hide(self) -> None:
+        self._stop_file_receiver()
         super().hide()
         for w in self.winfo_children():
             w.destroy()
@@ -162,6 +176,23 @@ class AccueilView(BaseView):
                 corner_radius=9, command=command)
             button.pack(padx=9, pady=(0, 12))
             self._open_buttons.append(button)
+        self._receiving = False
+        self._file_receiver = None
+        self._intake_controls = None
+        if os.name == 'nt':
+            self._intake_controls = ctk.CTkFrame(center, fg_color='transparent')
+            self._intake_controls.pack(fill='x', pady=(12, 0))
+            self._paste_button = ctk.CTkButton(self._intake_controls,
+                text='Coller une trace ou une archive (Ctrl+V)', width=260, height=32,
+                fg_color=UI_COLORS['control'], hover_color=UI_COLORS['hover'],
+                text_color=UI_COLORS['text'], command=self._paste_trace)
+            self._paste_button.pack()
+            ctk.CTkLabel(self._intake_controls,
+                text='Déposez une trace .old/.txt sur cette fenêtre.',
+                font=('Segoe UI', 11), text_color=UI_COLORS['muted']).pack()
+            self._receive_status = ctk.CTkLabel(self._intake_controls, text='',
+                height=1, wraplength=540, text_color=UI_COLORS['accent'])
+            self._receive_status.pack()
         self._landing_hint = ctk.CTkLabel(center,
             text='ÉTATS MACHINE     ·     PARCOURS DES BOÎTES     ·     RAPPORTS',
             font=('Consolas', 10), text_color='#71879d', height=22)
@@ -306,30 +337,121 @@ class AccueilView(BaseView):
             bar.set(0)
         self.after(1000, self._update_usage)
 
+    def _install_file_receiver(self):
+        if os.name != 'nt':
+            return
+        try:
+            import ctypes as C
+            from ctypes import wintypes as W
+            from Widgets.trace_file_receiver import WindowsTraceReceiver
+            user = C.WinDLL('user32')
+            user.GetAncestor.argtypes = [W.HWND, W.UINT]
+            user.GetAncestor.restype = W.HWND
+            hwnd = user.GetAncestor(self.master.winfo_id(), 2)
+            self._file_receiver = WindowsTraceReceiver(hwnd, self.post_ui,
+                self._receive_started, self._receive_finished, self._receive_error,
+                on_progress=self._receive_progress)
+            self.bind_shortcut('<Control-v>', self._paste_trace)
+            self.bind_shortcut('<Control-V>', self._paste_trace)
+            self.bind_shortcut('<Escape>', self._cancel_receive)
+        except Exception as exc:
+            self._stop_file_receiver()
+            self._paste_button.configure(state='disabled')
+            self._receive_status.configure(text=f'Réception Windows indisponible : {exc}', text_color='#ff6666')
+
+    def _stop_file_receiver(self):
+        receiver = getattr(self, '_file_receiver', None)
+        if receiver is not None:
+            receiver.close()
+            self._file_receiver = None
+        self._receiving = False
+
+    def _input_busy(self):
+        receiver = getattr(self, '_file_receiver', None)
+        return (getattr(self, '_load_busy', False) or getattr(self, '_receiving', False)
+                or bool(receiver and receiver.busy))
+
+    def _update_intake_controls(self):
+        busy = self._input_busy()
+        for button in self._open_buttons:
+            button.configure(state='disabled' if busy else 'normal')
+        receiver = getattr(self, '_file_receiver', None)
+        if receiver is not None:
+            receiver.enabled = not busy
+            self._paste_button.configure(state='disabled' if busy else 'normal')
+
+    def _paste_trace(self):
+        if self._file_receiver is not None and not self._input_busy():
+            self._file_receiver.paste()
+
+    def _cancel_receive(self):
+        if self._receiving and self._file_receiver is not None:
+            self._file_receiver.cancel.set()
+            return 'break'
+
+    def _receive_started(self, receiver, token):
+        if receiver is not self._file_receiver or not self._visible:
+            return
+        self._receiving = True
+        self._show_progress(False)
+        self._receive_status.configure(text='Réception ou extraction en cours… (Échap pour annuler)', text_color=UI_COLORS['accent'])
+        self._update_intake_controls()
+
+    def _receive_error(self, receiver, error):
+        if receiver is self._file_receiver and self._visible and not self._input_busy():
+            self._show_progress(False)
+            self._receive_status.configure(text=error, text_color='#ff6666')
+
+    def _receive_progress(self, receiver, token, message):
+        if receiver is self._file_receiver and self._visible and self._receiving and token == receiver.token:
+            self._receive_status.configure(text=message + ' (Échap pour annuler)')
+
+    def _receive_finished(self, receiver, token, path, error, stream=None):
+        active = receiver.complete(token, stream)
+        if not active or receiver is not self._file_receiver or not self._visible:
+            if path is not None:
+                from Models.trace_archive import discard_archive
+                discard_archive(path)
+            if receiver is self._file_receiver and self._visible and token == receiver.token and receiver.cancel.is_set():
+                self._receiving = False
+                self._receive_status.configure(text='Réception annulée.')
+                self._update_intake_controls()
+            return
+        self._receiving = False
+        self._receive_status.configure(text=error or '', text_color='#ff6666' if error else UI_COLORS['accent'])
+        self._update_intake_controls()
+        if path is not None and not error:
+            if Path(path).is_dir():
+                self._load_folder(str(path))
+            else:
+                self._load(str(path))
+
     def _open_file(self) -> None:
-        initial_dir = str(getattr(self.master, '_trace_dialog_directory', PROJECT_ROOT))
-        path = filedialog.askopenfilename(
-            title='Ouvrir une trace AlphaV2',
-            initialdir=initial_dir,
-            filetypes=[
-                ('Traces AlphaV2', '*.old *.txt'),
-                ('Trace .old', '*.old'),
-                ('Trace .txt', '*.txt'),
-                ('Tous les fichiers', '*.*'),
-            ],
-        )
+        if self._input_busy():
+            return
+        receiver = getattr(self, '_file_receiver', None)
+        if receiver is not None:
+            receiver.enabled = False
+        try:
+            path = ask_trace_path(self, initialdir=str(_trace_dialog_directory()))
+        finally:
+            if receiver is not None:
+                receiver.enabled = not receiver.closed
         if path:
-            self.master._trace_dialog_directory = Path(path).parent
             self._load(path)
 
     def _open_folder(self) -> None:
-        initial_dir = str(getattr(self.master, '_trace_dialog_directory', PROJECT_ROOT))
-        path = filedialog.askdirectory(
-            title='Ouvrir un dossier de traces AlphaV2',
-            initialdir=initial_dir,
-        )
+        if self._input_busy():
+            return
+        receiver = getattr(self, '_file_receiver', None)
+        if receiver is not None:
+            receiver.enabled = False
+        try:
+            path = ask_trace_path(self, initialdir=str(_trace_dialog_directory()), folders_only=True)
+        finally:
+            if receiver is not None:
+                receiver.enabled = not receiver.closed
         if path:
-            self.master._trace_dialog_directory = Path(path)
             self._load_folder(path)
 
     def _load(self, path: str) -> None:
@@ -339,10 +461,11 @@ class AccueilView(BaseView):
         self._start_loading('folder_catalog', path)
 
     def _start_loading(self, mode: str, path: str) -> None:
-        if getattr(self, '_load_busy', False):
+        if self._input_busy():
             return
         path = str(Path(path).resolve())
         self._load_busy = True
+        self._update_intake_controls()
         self._progress_tracker = ProgressTracker(mode)
         self._progress_rendered_at = -float('inf')
         self._progress_render_job = None
@@ -367,6 +490,7 @@ class AccueilView(BaseView):
             self._load_session = LoadingSession()
             self._load_task = self._load_session.start(mode, path=path)
             if mode == 'file' and Path(path).is_file():
+                self.after(1, self.preparation_step, self._prepare_file_structure, self._on_error)
                 from Models.resource_policy import detect_resources, budget_for, worker_estimate
                 resources = detect_resources()
                 if resources.reliable and resources.cpus >= 4 and budget_for(resources) >= 4 * worker_estimate(Path(path).stat().st_size):
@@ -378,6 +502,14 @@ class AccueilView(BaseView):
             self.after(10, self._poll_loading)
         except Exception as exc:
             self._on_error(str(exc))
+
+    def _prepare_file_structure(self):
+        if not self._load_busy or self._prepared_view is not None:
+            return
+        from Views.traceView import TraceView
+        view = self._prepared_view = TraceView(self.master, self._load_path, (), events=[],
+            diagnostics=[], references=[], load_session=self._load_session)
+        view.prepare_structure()
 
     def _poll_loading(self) -> None:
         if not self._load_busy:
@@ -397,6 +529,8 @@ class AccueilView(BaseView):
                     )
                 elif kind == 'catalog':
                     self._folder_catalog = payload
+                elif kind == 'events' and not self._load_data['events']:
+                    self._load_data['events'] = payload
                 elif kind in ('events', 'diagnostics', 'references'):
                     self._load_data[kind].extend(payload)
                 elif kind == 'entry_done':
@@ -431,11 +565,17 @@ class AccueilView(BaseView):
                                    load_session=self._load_session)
         elif self._load_mode == 'file':
             data = self._loaded_entries[0]
-            from Views.traceView import TraceView
-            view = TraceView(self.master, data['filepath'], data['frames'],
-                             events=data['events'], diagnostics=data['diagnostics'],
-                             references=data['references'], load_session=self._load_session,
-                             navigation=data.get('navigation'), preloaded_trace=self._preloaded_trace)
+            view = self._prepared_view
+            if view is None:
+                from Views.traceView import TraceView
+                view = TraceView(self.master, data['filepath'], data['frames'],
+                                 events=data['events'], diagnostics=data['diagnostics'],
+                                 references=data['references'], load_session=self._load_session,
+                                 navigation=data.get('navigation'), preloaded_trace=self._preloaded_trace)
+            else:
+                view._set_analysis_data(data['frames'], data['events'], data['diagnostics'],
+                                        data['references'], data.get('navigation'))
+                view._preloaded_trace = self._preloaded_trace
             if self._preloaded_trace is not None:
                 view.preparation_timings['prechargement_trace'] = self._raw_preload_seconds
                 self._preloaded_trace = None
@@ -469,6 +609,9 @@ class AccueilView(BaseView):
             self._preloaded_trace = None
 
     def _finish_loading(self, view) -> None:
+        from Models.trace_archive import archive_root
+
+        view._archive_root = archive_root(self._load_path)
         self._progress_tracker.ready()
         self._render_progress(force=True)
         self._load_busy = False
@@ -480,6 +623,7 @@ class AccueilView(BaseView):
         self.master.switch_view(view)
 
     def destroy(self) -> None:
+        self._stop_file_receiver()
         self._discard_preloaded_trace()
         session = getattr(self, '_load_session', None)
         if session is not None:
@@ -491,6 +635,8 @@ class AccueilView(BaseView):
 
     def _show_progress(self, visible: bool) -> None:
         if visible:
+            if self._intake_controls is not None:
+                self._intake_controls.pack_forget()
             self._landing_intro.pack_forget()
             self._signal_frame.pack_forget()
             self._landing_hint.pack_forget()
@@ -511,6 +657,8 @@ class AccueilView(BaseView):
             self._landing_actions.pack_configure(pady=0)
             self._landing_intro.pack(before=self._landing_actions)
             self._signal_frame.pack(fill='x', pady=(16, 22), before=self._landing_actions)
+            if self._intake_controls is not None:
+                self._intake_controls.pack(fill='x', pady=(12, 0))
             self._landing_hint.pack(pady=(18, 0))
 
     def _set_progress_text(self, title: str, step: str, current_step: str | None = None) -> None:
@@ -600,10 +748,14 @@ class AccueilView(BaseView):
         if prepared is not None:
             prepared.destroy()
             self._prepared_view = None
+        if getattr(self, '_load_busy', False):
+            from Models.trace_archive import discard_archive
+            discard_archive(self._load_path)
         self._load_task = None
         self._load_data = None
         self._loaded_entries = []
         self._load_busy = False
+        self._update_intake_controls()
         self._show_progress(True)
         for widget in (self._progress_bar, self._progress_step_lbl,
                        self._progress_estimate_lbl, self._progress_steps_frame):

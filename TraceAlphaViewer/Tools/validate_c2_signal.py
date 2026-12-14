@@ -250,7 +250,7 @@ class C2Tests(unittest.TestCase):
                     self.assertLess(priorities.index('T4 -'), priorities.index('Capteur C2'))
                     page.locator('.priorities').screenshot(path=str(output/'priorites-large.png'))
                     detail = page.locator('details[data-group^="C2_SIGNAL_ANOMALY:"]')
-                    detail.locator('> summary').click()
+                    page.locator('[data-diagnostic-select^="C2_SIGNAL_ANOMALY:"]').click()
                     detail.locator('.incident-series').evaluate('(node)=>node.open=true')
                     self.assertIn('10 bascule(s)', detail.inner_text())
                     self.assertIn('Blocage confirmé', detail.inner_text())
@@ -271,7 +271,7 @@ class C2Tests(unittest.TestCase):
                     page.set_viewport_size({'width':1600, 'height':1000})
                     detail.screenshot(path=str(output/'c2-large.png'))
                     robot = page.locator('details[data-group^="DemVidageComplet:"]')
-                    robot.locator('> summary').click()
+                    page.locator('[data-diagnostic-select^="DemVidageComplet:"]').click()
                     self.assertIn('Info', robot.inner_text())
                     self.assertIn('Aucune demande', robot.inner_text())
                     with page.expect_download() as download:

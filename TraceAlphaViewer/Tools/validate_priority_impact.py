@@ -146,10 +146,13 @@ class ImpactTests(unittest.TestCase):
                 self.assertIn('Capteur C5',text)
                 # Un cycle T5 rare reste en alerte et quitte les trois priorites.
                 self.assertNotIn('T5 - Boite',text)
+                page.locator('[data-diagnostic-select^="T5_STALE_UNMEASURED_BOX:"]').click()
                 self.assertIn('Alerte',page.locator('details.group[data-group^="T5_STALE_UNMEASURED_BOX:"] > summary').inner_text())
+                c5_group_id = payload['groups'][0]['id']
+                page.locator(f'[data-diagnostic-select="{c5_group_id}"]').click()
                 summary=page.locator('details.group[data-group^="C5_SIGNAL_ANOMALY:"] > summary').first
                 self.assertEqual(summary.inner_text().count('transfert T3→T4 bloqué'),1)
-                self.assertIn('42 h 52 observées · reprise non confirmée',summary.inner_text())
+                self.assertIn('42 h 52 observées · reprise non confirmée',summary.locator('..').text_content())
                 self.assertNotIn('184053',summary.inner_text())
                 self.assertEqual(page.locator('details.group').first.get_attribute('data-group').split(':')[0],'C5_SIGNAL_ANOMALY')
                 with page.expect_download() as download:page.locator('[data-pdf]').click()

@@ -99,6 +99,8 @@ class BoxInfo:
 
 @dataclass
 class MachineState:
+    box_type = BoxInfo
+
     line_num: int = 0
     timestamp: float = 0.0      # secondes depuis le début de la trace
     timestamp_str: str = ""     # "HH:MM:SS"
@@ -188,3 +190,34 @@ class MachineState:
         h, r = divmod(t, 3600)
         m, s = divmod(r, 60)
         return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+class _BoxForLoading(BoxInfo):
+    """Réutilise les valeurs scalaires tant que le parser ne modifie aucun champ."""
+
+    __slots__ = ('_packed_fields',)
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+        if self._packed_fields is not None:
+            object.__setattr__(self, '_packed_fields', None)
+
+    def packed_fields(self):
+        values = self._packed_fields
+        if values is None:
+            values = tuple(vars(self).values())
+            object.__setattr__(self, '_packed_fields', values)
+        return values
+
+
+def _new_loading_box(*args, **kwargs):
+    # Initialiser le dictionnaire par le constructeur de la dataclass, sans
+    # invalider le cache pour chacun de ses champs par défaut.
+    box = _BoxForLoading.__new__(_BoxForLoading)
+    object.__setattr__(box, '__dict__', vars(BoxInfo(*args, **kwargs)))
+    object.__setattr__(box, '_packed_fields', None)
+    return box
+
+
+class _MachineStateForLoading(MachineState):
+    box_type = staticmethod(_new_loading_box)

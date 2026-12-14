@@ -1,12 +1,13 @@
 """Mesures par cycle boite et ecarts a la BdD, independants du rendu."""
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from statistics import mean, median
 from operator import attrgetter
+from Models.occurrence_order import recent_proofs
 
 from Models.dimension_check import (DIMENSION_TOLERANCE_MM, DIMENSION_TOLERANCES_MM,
     dimension_tolerance, dimension_finding_code, measurement_orientation, best_orientation_dimensions,
     orientation_category)
-from Models.measurement_identity import measurement_exclusion, EXCLUSION_LABELS
+from Models.measurement_identity import measurement_exclusion, technical_reference_family, EXCLUSION_LABELS
 
 AXES = (('length', 'Longueur T4/C6 (T4C)', 2), ('width', 'Largeur T5/C9', 0),
         ('height', 'Hauteur T5/LzB', 1))
@@ -307,10 +308,13 @@ class MeasurementCollector:
         self.active, self.cycles, self.samples = {}, {}, []
         self.serial = self.ambiguous_count = 0
         self.ambiguous_previous = Counter()
+        self.ambiguous_lines = deque(maxlen=10)
         self._previous_values = None
         self._repeat_safe = False
 
-    def consume(self, frame_index, frame):
+    def consume(self, frame_index, frame, *, boxes_unchanged=False):
+        if boxes_unchanged and self._repeat_safe:
+            return
         values = tuple(_measurement_values(box) for box in frame.boxes_on_T5)
         if self._repeat_safe and values == self._previous_values:
             return
@@ -318,6 +322,7 @@ class MeasurementCollector:
         serial, ambiguous_count = self.serial, self.ambiguous_count
         ambiguous_previous = self.ambiguous_previous
         boxes = frame.boxes_on_T5
+        observed_at = frame.raw_lines[-1][0] if frame.raw_lines else frame.line_num
         barcode_counts = Counter(b.barcode or b.source_ref for b in boxes)
         counts = Counter(('A', b.id_alpha) if b.id_alpha else ('B', b.id_b) if b.id_b
                          else ('P', b.t5_transfer_id) if b.t5_transfer_id
@@ -360,15 +365,34 @@ class MeasurementCollector:
                 cycles[key] = {'last': None, 'signature': None, 'missing': 'incomplete', 'c9_error': False,
                                'exclusion': ''}
             item = cycles[key]
+            if box.id_alpha and not item.get('id_alpha'):
+                item['id_alpha_line'] = observed_at
             item.update(aliases=list(dict.fromkeys(item.get('aliases', []) + box_aliases)),
                         id_alpha=box.id_alpha or item.get('id_alpha', 0),
                         id_b=box.id_b or item.get('id_b', 0))
             used.add(key)
             current[key] = item
-            item['exclusion'] = measurement_exclusion(box)
+            exclusion = measurement_exclusion(box)
+            if exclusion != item['exclusion'] or box.barcode != item.get('technical_reference'):
+                item['exclusion_line'] = observed_at
+            item['exclusion'] = exclusion
+            item['technical_reference'] = box.barcode
+            item['observed_at'] = observed_at
             if item['exclusion']:
                 if item['last'] is not None:
                     item['last']['final'] = False
+                if exclusion == 'reference_absent':
+                    dimensions = (box.measured_t4_length_mm, box.measured_t5_width_mm, box.measured_t5_height_mm)
+                    sources = dict(length=box.measured_t4_line, width=box.measured_t5_line,
+                                   height=box.measured_height_line, identity=box.camera_identity_line)
+                    item['robot_measurement'] = None
+                    if (box.id_alpha and box.measurement_status != 'c9_error'
+                            and all(v > 0 for v in dimensions) and all(sources.values())):
+                        item['robot_measurement'] = dict(id_alpha=box.id_alpha, id_b=box.id_b,
+                            display_line=frame.line_num, barcode=box.identified_barcode,
+                            camera_identity_source=box.camera_identity_source, current_reference=box.barcode,
+                            sources=sources, invalid=False, rejected_dimensions='[DINH]' in box.barcode.upper(),
+                            code='')
                 continue
             expected = [box.bdd_width_mm, box.bdd_height_mm, box.bdd_length_mm]
             measured = [box.measured_t5_width_mm, box.measured_t5_height_mm,
@@ -415,7 +439,11 @@ class MeasurementCollector:
                 'invalid': item['c9_error'], 'final': True}
             item['last'] = observation
             samples.append(observation)
-        ambiguous_count += sum((ambiguous_now - ambiguous_previous).values())
+        added_ambiguities = sum((ambiguous_now - ambiguous_previous).values())
+        ambiguous_count += added_ambiguities
+        if added_ambiguities and observed_at > 0:
+            if not self.ambiguous_lines or self.ambiguous_lines[-1]['line'] != observed_at:
+                self.ambiguous_lines.append({'line': observed_at})
         ambiguous_previous = ambiguous_now
         active = current
         self.active, self.serial = active, serial
@@ -434,14 +462,34 @@ class MeasurementCollector:
         excluded = Counter({'ambiguous': ambiguous_count})
         comparable = []
         finals = []
+        excluded_cycles = []
+        excluded_examples = defaultdict(list)
+        family_counts = Counter()
+        family_examples = defaultdict(list)
+        if self.ambiguous_lines:
+            excluded_examples['ambiguous'].extend(self.ambiguous_lines)
+        robot_measurements = []
         for item in cycles.values():
             last = item['last']
-            if item['exclusion']:
-                excluded[item['exclusion']] += 1
-            elif item['c9_error']:
-                excluded['invalid'] += 1
-            elif last is None:
-                excluded[item['missing']] += 1
+            reason = item['exclusion'] or ('invalid' if item['c9_error'] else item['missing'] if last is None else '')
+            if reason:
+                excluded[reason] += 1
+                line = item.get('exclusion_line') if item['exclusion'] else item['observed_at']
+                if reason == 'unknown':
+                    family = technical_reference_family(item['technical_reference'])
+                    family_counts[family] += 1
+                if line:
+                    sample = dict(line=line, id_alpha=item['id_alpha'], id_b=item['id_b'],
+                                  reference=item['technical_reference'])
+                    excluded_examples[reason].append(sample)
+                    if reason == 'unknown':
+                        family_examples[family].append(sample)
+                if reason == 'reference_absent' and item.get('robot_measurement'):
+                    robot_measurements.append(item['robot_measurement'])
+                if item['id_alpha'] and item['id_alpha_line']:
+                    excluded_cycles.append((item['id_alpha'], item['id_b'], item['id_alpha_line'],
+                                            item['observed_at'], reason, item['technical_reference'],
+                                            max(item['id_alpha_line'], item.get('exclusion_line', 0))))
             elif last['code'] == 'ORIENTATION':
                 excluded[last['orientation_state']] += 1
                 finals.append(last)
@@ -451,6 +499,14 @@ class MeasurementCollector:
         summary, products = _analyze_comparable(comparable, excluded)
         summary['cycle_count'] = serial + ambiguous_count
         return {'summary': summary, 'samples': samples, 'finals': finals,
+                'excluded_cycles': excluded_cycles,
+                'technical_exclusion_families': {
+                    family: dict(count=count, examples=recent_proofs(family_examples[family], 10))
+                    for family, count in family_counts.items()},
+                **({'excluded_examples': {reason: recent_proofs(rows, 10)
+                                          for reason, rows in excluded_examples.items()}}
+                   if excluded_examples else {}),
+                **({'robot_measurements': robot_measurements} if robot_measurements else {}),
                 'references': build_reference_lists(comparable, products, summary),
                 'orientation_references': build_orientation_lists(finals)}
 
@@ -490,7 +546,7 @@ def build_orientation_lists(finals):
             groups.setdefault(proof['barcode'], []).append(proof)
         rows = []
         for barcode, proofs in groups.items():
-            proofs.sort(key=lambda sample: (sample['display_frame_index'], sample['display_line'], sample['cycle']))
+            proofs = recent_proofs(proofs)
             count, total = len(proofs), totals[barcode]
             rows.append({'barcode': barcode, 'name': proofs[0].get('name', ''), 'count': count,
                          'total': total, 'percent': 100 * count / total, 'samples': proofs,
@@ -521,21 +577,14 @@ def build_reference_lists(samples, products=None, summary=None):
             for barcode, proofs in groups.items():
                 stats = _stats(proofs, index)
                 worst = stats['min_signed'] if side == 'under' else stats['max_signed']
-                proofs = sorted(proofs, key=lambda s: (-abs(s['deltas'][index]),
-                                s['sources'].get(name) or float('inf'), s['cycle']))
+                proofs = recent_proofs(proofs)
                 product_rows = by_barcode[barcode]
                 center = summary['axes'][name]['recurrence'][side]['cluster']['center']
                 observations = [_close_product(row, center, index) for row in product_rows]
-                representatives = []
-                for row in product_rows:
-                    close = [s for s in row['samples'] if abs(s['deltas'][index] - center) <= 1]
-                    candidates = ([min(close, key=lambda s: abs(s['deltas'][index]) )] if close else [])
-                    candidates += representative_samples(row['samples'], code={'length':'T4_LENGTH', 'width':'T5_WIDTH', 'height':'T5_HEIGHT'}[name])
-                    representatives.extend(s for s in candidates[:3] if s not in representatives)
                 rows.append(dict(stats, barcode=barcode, name=proofs[0].get('name', ''),
                                  total=totals[barcode], percent=100 * len(proofs) / totals[barcode],
                                  worst=worst, samples=proofs, observations=observations,
-                                 variant_count=len(product_rows), representatives=representatives))
+                                 variant_count=len(product_rows), representatives=recent_proofs(proofs, 3)))
             result[name][side] = sorted(rows, key=lambda r: (-abs(r['worst']), -r['count'], r['barcode']))
         for side in ('under', 'over'):
             cluster = summary['axes'][name]['recurrence'][side]['cluster']
@@ -549,15 +598,11 @@ def build_reference_lists(samples, products=None, summary=None):
                         continue
                     observations = [_close_product(row, center, index) for row in product_rows]
                     stats = _stats(close, index)
-                    representatives = []
-                    for product in product_rows:
-                        representative = min(product['samples'], key=lambda s: abs(s['deltas'][index] - center))
-                        representatives.append(representative)
                     worst = max((s['deltas'][index] for s in close), key=abs)
                     rows.append(dict(stats, barcode=barcode, name=comparable[0].get('name', ''),
                                      total=len(comparable), percent=100 * len(close) / len(comparable),
-                                     worst=worst, samples=sorted(comparable, key=lambda s: s['line']),
-                                     observations=observations, variant_count=len(product_rows), representatives=representatives))
+                                     worst=worst, samples=recent_proofs(comparable),
+                                     observations=observations, variant_count=len(product_rows), representatives=recent_proofs(comparable, 3)))
             result[name][side + '_group'] = sorted(rows, key=lambda r: (-r['count'], r['barcode']))
     return result
 
@@ -566,10 +611,10 @@ def reference_page(analysis, axis, side, page=0, barcode=''):
     rows = analysis['references'][axis][side]
     if barcode:
         row = next(r for r in rows if r['barcode'] == barcode)
-        samples = row['samples']
+        samples = recent_proofs(row['samples'])
         return {'total': len(samples), 'samples': samples[page * 25:(page + 1) * 25],
                 'observations': row.get('observations', []), 'variant_count': row.get('variant_count', 1),
-                'representatives': row.get('representatives', [])}
+                'representatives': recent_proofs(samples, 3)}
     return {'total': len(rows), 'rows': [{k:v for k,v in row.items() if k not in ('samples', 'representatives')}
                                         for row in rows[page * 25:(page + 1) * 25]]}
 
@@ -577,28 +622,9 @@ def reference_page(analysis, axis, side, page=0, barcode=''):
 def representative_samples(samples, limit=3, code=None):
     if not samples:
         return []
-    # Les preuves finales portent les effectifs et les extremes du bilan.
+    # Les aperçus présentent les dernières mesures finales, sans changer les effectifs.
     final = [s for s in samples if s.get('final', True)]
-    ordered = sorted(final or samples, key=lambda s: s['line'])
-    indexes = {'T4_LENGTH': (2,), 'T5_WIDTH': (0,), 'T5_HEIGHT': (1,)}.get(code, (0, 1, 2))
-    values = lambda s: [s['deltas'][i] for i in indexes if i < len(s.get('deltas', []))]
-    score = lambda s: max((abs(v) for v in values(s)), default=0)
-    center = median(score(s) for s in ordered)
-    below = [s for s in ordered if any(s['deltas'][i] < -dimension_tolerance(i) for i in indexes if i < len(s.get('deltas', [])))]
-    above = [s for s in ordered if any(s['deltas'][i] > dimension_tolerance(i) for i in indexes if i < len(s.get('deltas', [])))]
-    candidates = []
-    if below:
-        candidates.append(min(below, key=lambda s: min(values(s))))
-    if above:
-        candidates.append(max(above, key=lambda s: max(values(s))))
-    candidates += [ordered[0], min(ordered, key=lambda s: abs(score(s) - center))]
-    result = []
-    for item in candidates + ordered:
-        if item not in result:
-            result.append(item)
-        if len(result) == limit:
-            break
-    return result
+    return recent_proofs(final or samples, limit)
 
 
 def summary_text(summary, names=None):

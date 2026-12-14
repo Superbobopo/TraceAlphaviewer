@@ -32,6 +32,8 @@ class WorkerTask:
         self.process = None
         self._directory = directory
         self._request = dict(request, job_id=self.job_id)
+        self._entry_session = Path(request['session']).resolve() if request.get('stored_entry') else None
+        self._family_output = Path(request['family_output']) if request.get('family_output') else None
         self._resource_governor = resource_governor
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -42,6 +44,27 @@ class WorkerTask:
                 return
             except Full:
                 pass
+
+    def _receive_stored_entry(self, location):
+        directory = Path(location).resolve()
+        if self._entry_session is None or not directory.is_relative_to(self._entry_session):
+            raise OSError('Résultats du chargement hors de la session active')
+        with (directory / 'entry.pkl').open('rb') as source:
+            entry, diagnostics, references, counts = pickle.load(source)
+        if Path(entry['store']).resolve() != directory:
+            raise OSError('Résultats du chargement incompatibles')
+        events = []
+        if counts['events']:
+            with (directory / 'events.pkl').open('rb') as source:
+                events = pickle.load(source)
+        sections = (('events', events), ('diagnostics', diagnostics), ('references', references))
+        if any(not isinstance(items, list) or len(items) != counts[kind] for kind, items in sections):
+            raise OSError('Résultats du chargement incomplets')
+        self._put('entry', entry)
+        for kind, items in sections:
+            if items:
+                self._put(kind, items)
+        self._put('entry_done', counts)
 
     def _run(self) -> None:
         completed = False
@@ -84,6 +107,17 @@ class WorkerTask:
                     break
                 if job_id != self.job_id:
                     continue
+                if kind == 'stored_entry':
+                    self._receive_stored_entry(payload)
+                    continue
+                if kind == 'stored_family_result':
+                    if self._family_output is None or self._family_output.resolve().parent != self._directory.resolve():
+                        raise OSError('Résultats diagnostiques hors du sous-worker actif')
+                    with self._family_output.open('rb') as source:
+                        payload = pickle.load(source)
+                    if not isinstance(payload, dict):
+                        raise OSError('Résultats diagnostiques stockés incompatibles')
+                    kind = 'family_result'
                 self._put(kind, payload)
                 if kind in ('done', 'error'):
                     completed = True
@@ -150,6 +184,8 @@ class LoadingSession:
             raise RuntimeError('La session de trace est fermee')
         if mode in ('file', 'folder', 'folder_catalog', 'folder_group'):
             arguments['path'] = str(Path(arguments['path']).resolve())
+            if mode != 'folder_catalog':
+                arguments['stored_entry'] = True
         task = WorkerTask(self.directory / ('job-' + uuid.uuid4().hex),
                           dict(arguments, mode=mode, session=str(self.directory)),
                           resource_governor=self._resource_governor or None)

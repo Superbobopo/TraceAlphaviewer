@@ -18,7 +18,7 @@ from typing import Callable, Optional
 import customtkinter as ctk
 from Widgets.ui_theme import ui_color
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 from Models.diagnostic import DiagnosticIncident
 from Models.robot_drain import t5_priority_score, drain_metric_text, drain_period_text
@@ -27,6 +27,7 @@ from Models.robot_drain import drain_box_text
 from Models.priority_impact import order_impact, prepare_impact, IMPACT_CODES
 from Models.trace_observations import OBSERVATION_CODES, observation_is_priority
 from Models.diagnostic_summary import normalize_summary_incidents
+from Models.occurrence_order import recent_proofs, recent_days, latest_incident_line
 from Models.diagnostic_report import write_diagnostic_report, report_files_available
 from Models.diagnostic_report import _metric_from_summary as _structured_metric
 from Models.state import MachineState
@@ -186,12 +187,13 @@ class DiagnosticPanel(ctk.CTkFrame):
         on_measurement_click=None,
         source_name='',
         on_measurement_sample=None,
+        omega_button=None,
         **kwargs,
     ):
         kwargs.setdefault('fg_color', ui_color(master, 'background', '#12121f'))
         kwargs.setdefault('corner_radius', 0)
         super().__init__(master, **kwargs)
-        self._incidents = normalize_summary_incidents(normalize_robot_incidents(incidents))
+        self._incidents = incidents
         self._frames = frames
         self._measurement_analysis = None if isinstance(frames, FrameStore) else analyze_measurements(frames or [])
         self._measurement_summary = (frames.measurement_summary if isinstance(frames, FrameStore)
@@ -221,6 +223,10 @@ class DiagnosticPanel(ctk.CTkFrame):
         self._report_retained = False
         self._report_promoting = False
         self._report_directory = None
+        self._omega_paths = ()
+        self._omega_btn = omega_button
+        if self._omega_btn is not None:
+            self._omega_btn.configure(command=self._attach_omega, state='normal')
         self._report_prepare_job = None
         self._highlight_line = None
         self._build()
@@ -489,12 +495,12 @@ class DiagnosticPanel(ctk.CTkFrame):
                 yield 'Aucun incident detecte sur l ensemble de la trace.\n', ('info',), None
             else:
                 yield 'Heure | Niveau | Zone | Ligne | Occurrences\n', ('header',), None
-            for incident in incidents:
+            for incident in sorted(incidents, key=latest_incident_line, reverse=True):
                 severity = incident.severity if incident.severity in _SEVERITY_STYLES else 'info'
                 severity_label = _SEVERITY_LABELS.get(severity, severity.upper())
                 zone = incident.belt or '-'
-                yield (f'{incident.start_time_str} | {severity_label} | {zone} | '
-                       f'{self._line_label(incident.first_line)} | {incident.count}x\n'), (severity,), incident
+                yield (f'{incident.end_time_str} | {severity_label} | {zone} | '
+                       f'{self._line_label(latest_incident_line(incident))} | {incident.count}x\n'), (severity,), incident
                 duration = 'observations discontinues' if incident.code == 'diffT4' else incident.duration_label()
                 yield f'{incident.title} ({duration})\n', (severity,), incident
         self._renderer.start(rows())
@@ -720,7 +726,7 @@ class DiagnosticPanel(ctk.CTkFrame):
         else:
             causes = '\n'.join(f'- {cause}' for cause in incident.probable_causes)
             checks = '\n'.join(f'- {check}' for check in incident.checks)
-            lines = ', '.join(self._line_label(line) for line in incident.event_lines[:12])
+            lines = ', '.join(self._line_label(line) for line in sorted(set(incident.event_lines), reverse=True)[:12])
             if len(incident.event_lines) > 12:
                 lines += ', ...'
             severity = _SEVERITY_LABELS.get(incident.severity, incident.severity.upper())
@@ -750,7 +756,7 @@ class DiagnosticPanel(ctk.CTkFrame):
                 names = {'T4_LENGTH': ('length',), 'T5_WIDTH': ('width',), 'T5_HEIGHT': ('height',)}.get(incident.code)
                 self._details.insert('end', '\n\nBILAN DES MESURES DE LA TRACE\n')
                 self._insert_measurement_summary(incident.measurement_stats, names)
-            for sample in incident.examples:
+            for sample in recent_proofs(incident.examples, 3 if incident.measurement_stats else 10):
                 self._details.insert('end', f"\n\nExemple {self._line_label(sample['line'])} - {sample['time_str']} - {sample['box']} {sample['barcode']}\n")
                 if 'measured' in sample:
                     self._details.insert('end', f"Largeur / hauteur / longueur : {sample['measured']} mm ; BdD {sample['expected']} mm ; ecarts {sample['deltas']} mm.")
@@ -773,7 +779,9 @@ class DiagnosticPanel(ctk.CTkFrame):
     def _show_t4_details(self, incident):
         self._details.insert('end', f'{incident.title}\n\n{incident.summary}\n\n{incident.symptom}\n\n'
             f'{incident.checks[1]}\n\nPremier contrôle : {incident.checks[0]}\n\nOBSERVATIONS PAR FICHIER\n')
-        for index, segment in enumerate(incident.metrics['segments']):
+        selected_lines = set(sorted({proof['line'] for row in incident.metrics['segments']
+                                    for proof in row['examples']}, reverse=True)[:10])
+        for index, segment in enumerate(sorted(incident.metrics['segments'], key=lambda row: row['last_line'], reverse=True)):
             tag = f't4-segment-{index}'
             label = (f"{self._line_label(segment['first_line'])} — {segment['count']} contrôles "
                      f"(déplier/replier)\n")
@@ -782,7 +790,9 @@ class DiagnosticPanel(ctk.CTkFrame):
             start = self._details.index('end-1c')
             self._details.insert('end', f"{segment['start_time_str']} → {segment['end_time_str']}\n"
                 'Période des observations, sans panne continue établie.\n')
-            for sample in segment['examples'][:10]:
+            for sample in recent_proofs(segment['examples'], 10):
+                if sample['line'] not in selected_lines:
+                    continue
                 line = sample['line']
                 self._measurement_link(f"{sample['detail']} · {self._line_label(line)}\n",
                     lambda target=line: self._on_measurement_click(target) if self._on_measurement_click else None,
@@ -807,8 +817,10 @@ class DiagnosticPanel(ctk.CTkFrame):
         daily = metrics.get('daily', [])
         if not daily:
             daily = [{'label': 'Dates indisponibles', 'count': incident.count,
-                      'examples': [{'line': line, 'time_str': ''} for line in incident.event_lines[:10]]}]
-        for index, day in enumerate(daily):
+                      'examples': [{'line': line, 'time_str': ''} for line in sorted(set(incident.event_lines), reverse=True)[:10]]}]
+        selected_lines = set(sorted({proof['line'] for day in daily
+                                    for proof in day.get('examples', []) + day.get('pick_examples', [])}, reverse=True)[:10])
+        for index, day in enumerate(recent_days(daily)):
             count = day['count']
             if day.get('observed') is False:
                 self._details.insert('end', f"{day['label']} — Période non couverte\n")
@@ -816,7 +828,9 @@ class DiagnosticPanel(ctk.CTkFrame):
             if 'rejected_boxes_count' in day:
                 self._details.insert('end', f"{day['label']} — {day['rejected_boxes_count']} boîte(s) évacuée(s), "
                                      f"{day['robot_picked_boxes_count']} prise(s) confirmée(s)\n")
-                for proof in day.get('pick_examples', [])[:10]:
+                for proof in recent_proofs(day.get('pick_examples', [])):
+                    if proof['line'] not in selected_lines:
+                        continue
                     target = proof['line']
                     self._measurement_link(f"Prise IdA:{proof['id_alpha']} · {self._line_label(target)}\n",
                         lambda line=target: self._on_measurement_click(line) if self._on_measurement_click else None,
@@ -831,8 +845,9 @@ class DiagnosticPanel(ctk.CTkFrame):
             start = self._details.index('end-1c')
             if day.get('first_time'):
                 self._details.insert('end', f"De {day['first_time']} a {day['last_time']}\n")
-            self._details.insert('end', f"{min(count, 10)} premieres sur {count}\n")
-            for sample in day['examples'][:10]:
+            latest = [sample for sample in recent_proofs(day['examples']) if sample['line'] in selected_lines]
+            self._details.insert('end', f"{len(latest)} dernières demandes présentées sur {count}\n")
+            for sample in latest:
                 line = sample['line']
                 text = f"{sample['time_str']} · {self._line_label(line)}\n"
                 if self._on_measurement_click:
@@ -902,6 +917,8 @@ class DiagnosticPanel(ctk.CTkFrame):
         self._measurement_link('\nRetour au bilan', self._show_global_summary, 'measurement-back')
         self._details.configure(state='disabled')
         self._details.yview_moveto(0)
+        if barcode and page == 0 and data['samples']:
+            self._navigate_measurement_sample(data['samples'][0], axis)
 
     def _cancel_measurement_task(self):
         if self._measurement_job is not None:
@@ -985,7 +1002,7 @@ class DiagnosticPanel(ctk.CTkFrame):
             if page == 0:
                 representatives = data.get('representatives', [])
                 if representatives:
-                    self._details.insert('end', 'Exemples representatifs, conformes voisins inclus :\n')
+                    self._details.insert('end', 'Dernières occurrences, conformes voisines incluses selon le filtre :\n')
                 index = next(index for name,_,index in AXES if name == axis)
                 for i,sample in enumerate(representatives):
                     self._details.insert('end', f"{sample['box']} — {sample['time_str']} — "
@@ -1099,7 +1116,9 @@ class DiagnosticPanel(ctk.CTkFrame):
                 self._report_directory = self._load_session.directory / ('report-' + uuid.uuid4().hex)
             self._report_task = self._load_session.start(
                 'report', store=str(self._frames.directory), incidents=self._incidents,
-                source_name=self._source_name, output_dir=str(self._report_directory))
+                source_name=self._source_name, output_dir=str(self._report_directory), omega_paths=self._omega_paths)
+            if self._omega_btn is not None:
+                self._omega_btn.configure(state='disabled')
             self._report_path = None
             self._report_retained = False
             self._report_job = self.after(10, self._poll_report)
@@ -1110,6 +1129,8 @@ class DiagnosticPanel(ctk.CTkFrame):
         text = 'Rapport en préparation…' if preparing else 'Rapport web'
         width = max(100, self._report_btn.cget('font').measure(text) + 20)
         self._report_btn.configure(text=text, width=width, state='disabled' if preparing else 'normal')
+        if self._omega_btn is not None:
+            self._omega_btn.configure(state='disabled' if self._report_task is not None else 'normal')
 
     def _report_failed(self, error):
         self._report_task = None
@@ -1123,9 +1144,31 @@ class DiagnosticPanel(ctk.CTkFrame):
         try:
             self._report_task = self._load_session.start('retain_report', report=str(self._report_path))
             self._report_promoting = True
+            if self._omega_btn is not None:
+                self._omega_btn.configure(state='disabled')
             self._report_job = self.after(10, self._poll_report)
         except Exception as exc:
             self._report_failed(str(exc))
+
+    def _attach_omega(self):
+        if self._report_task is not None:
+            return
+        if self._report_prepare_job is not None:
+            self.after_cancel(self._report_prepare_job)
+            self._report_prepare_job = None
+        metadata = self._frames.source_metadata
+        sources = metadata.get('sources') or [metadata]
+        preferred = self._omega_paths[-1] if self._omega_paths else sources[-1]['filepath']
+        paths = filedialog.askopenfilenames(parent=self._host, title='Joindre des traces Oméga au rapport',
+                                            initialdir=str(Path(preferred).parent),
+                                            filetypes=[('Traces Oméga', '*.old *.txt'), ('Tous les fichiers', '*.*')])
+        if not paths:
+            self.prepare_web_report()
+            return
+        self._omega_paths = tuple(dict.fromkeys((*self._omega_paths, *paths)))
+        self._report_directory = None
+        self._report_path = None
+        self._open_web_report()
 
     def _open_web_report(self) -> None:
         self._report_requested = True

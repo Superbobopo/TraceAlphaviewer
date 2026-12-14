@@ -2,6 +2,12 @@ from __future__ import annotations
 
 
 DIAGNOSTIC_KNOWLEDGE: dict[str, dict[str, object]] = {
+    'turntable_command': {
+        'symptom': 'Alpha journalise la commande du plateau et son acquittement. La rotation réelle reste à vérifier.',
+        'causes': [],
+        'checks': ['Comparer la commande et la réponse Alpha, puis vérifier le mouvement du plateau sur la machine.'],
+        'confidence': 'forte pour les échanges journalisés',
+    },
     't5_drive_suspected': {
         'symptom': 'Boîte mesurée sur T4, transférée sur T5, sans hauteur ni largeur finale exploitable, puis supprimée informatiquement.',
         'causes': ['Défaut d’entraînement mécanique de T5 : tapis immobile ou entraînement intermittent.',

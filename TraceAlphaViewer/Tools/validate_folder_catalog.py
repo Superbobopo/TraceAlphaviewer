@@ -8,11 +8,37 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'TraceAlphaViewer'))
-from Models.folder_catalog import catalog_folder, validate_source
+from Models.folder_catalog import catalog_folder, read_source_identity, scan_source, validate_source
 from Tools.validate_alpha_folder_ui import fixture
 
 
 class CatalogTests(unittest.TestCase):
+    def test_legacy_identity_agrees_in_catalog_and_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'trace.old'
+            header = '01|02:33:00.0 OUVERTURE DE LA TRACE le 01/12/2026\n'
+            first = '01|02:33:19.1 ouverture de la base C:\\APOTEKA\\BASEALPHA1_ÉTÉ.MDB\n'
+            repeat = '01|02:33:20.1 OUVERTURE DE LA BASE "D:\\Traces Alpha\\basealpha1_été.mdb"\n'
+            for content, pharmacy in (
+                (first + repeat, 'Été'),
+                (first + '01|02:33:21.1 ouverture de la base BASEALPHA1_AUTRE.MDB\n', None),
+                (first + '01|02:33:21.1 C:\\APOTEKA\\BASEFIC000_AUTRE.MDB\n', None),
+                ('01|02:33:19.1 Recherche de BASEALPHA1_ÉTÉ.MDB\n', None),
+            ):
+                with self.subTest(pharmacy=pharmacy, content=content):
+                    path.write_bytes((header + content).encode('latin-1'))
+                    identity = read_source_identity(path)
+                    self.assertEqual(identity, scan_source(path)['identity'])
+                    group, = catalog_folder(path.parent)['groups']
+                    self.assertEqual(group['identity'], identity)
+                    if pharmacy is None:
+                        self.assertIsNone(identity)
+                    else:
+                        self.assertEqual(group['status'], 'ready')
+                        self.assertEqual(identity, dict(alpha_database='BASEALPHA1_ÉTÉ.MDB',
+                                                       pharmacy_database=None, alpha_number=None,
+                                                       pharmacy=pharmacy))
+
     def test_identity_copies_overlap_and_changed_source(self):
         with tempfile.TemporaryDirectory(dir=ROOT / 'build') as temporary:
             path = Path(temporary)

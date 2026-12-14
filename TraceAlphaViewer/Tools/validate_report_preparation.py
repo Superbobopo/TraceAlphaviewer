@@ -55,18 +55,31 @@ class PreparationTests(unittest.TestCase):
     def panel(self):
         store = object.__new__(FrameStore)
         store.directory = Path('fictif')
+        store.source_metadata = {'filepath': str(Path('fictif/TracAlpha1.old'))}
         task = SimpleNamespace(results=Queue())
         session = SimpleNamespace(directory=Path('session'), start=Mock(return_value=task))
         panel = SimpleNamespace(_frames=store, _report_directory=None,
             _report_prepare_job=None, _report_task=None, _report_path=None,
             _report_requested=False, _report_retained=False, _report_promoting=False,
             _report_btn=Mock(), _load_session=session, _incidents=[], _source_name='FICTIF',
+            _omega_paths=(), _omega_btn=None, _host=None,
             after=Mock(return_value='callback'), after_cancel=Mock(), _launch_report=Mock())
         panel._report_btn.cget.return_value = SimpleNamespace(measure=lambda text: len(text) * 7)
         for name in ('prepare_web_report', '_prepare_web_report', '_start_report',
-                     '_set_report_button', '_report_failed', '_retain_report', '_open_web_report', '_poll_report'):
+                     '_set_report_button', '_report_failed', '_retain_report', '_open_web_report', '_poll_report',
+                     '_attach_omega'):
             setattr(panel, name, MethodType(getattr(DiagnosticPanel, name), panel))
         return panel, task
+
+    @patch('Widgets.diagnostic_panel.filedialog.askopenfilenames', return_value=('TracOmega01.old', 'TracOmega02.txt'))
+    def test_joindre_omega_remplace_la_preparation_differee(self, selection):
+        panel, _ = self.panel()
+        panel.prepare_web_report()
+        panel._attach_omega()
+        panel.after_cancel.assert_called_once_with('callback')
+        self.assertTrue(panel._report_requested)
+        self.assertIsNone(panel._report_prepare_job)
+        self.assertEqual(panel._load_session.start.call_args.kwargs['omega_paths'], selection.return_value)
 
     def complete(self, panel, task, path):
         task.results.put(('result', str(path)))

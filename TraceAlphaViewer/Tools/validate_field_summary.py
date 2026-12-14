@@ -123,7 +123,9 @@ class FieldSummaryTests(unittest.TestCase):
             panel._show_details(panel._incidents[0])
             self.assertIn('32 contrôles',panel._details.get('1.0','end'))
             self.assertTrue(int(panel._details.tag_cget('t4-segment-0','elide')))
-            self.assertTrue(panel._details.tag_ranges('t4-source-2'))
+            latest = max(proof['line'] for segment in panel._incidents[0].metrics['segments'] for proof in segment['examples'])
+            self.assertTrue(panel._details.tag_ranges(f't4-source-{latest}'))
+            self.assertFalse(panel._details.tag_ranges('t4-source-2'))
             panel.destroy()
         finally:
             for job in app.tk.call('after','info'):app.tk.call('after','cancel',job)
@@ -143,10 +145,9 @@ class FieldSummaryTests(unittest.TestCase):
             errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
             for path in (report,fallback):
                 page.goto(path.as_uri())
+                page.locator('[data-diagnostic-select^="diffT4:"]').click()
                 t4=page.locator('details[data-group^="diffT4:"]')
                 self.assertEqual(t4.count(),1)
-                self.assertIsNone(t4.get_attribute('open'))
-                t4.locator('>summary').click()
                 self.assertLessEqual(t4.locator('.incident-series').count(),10)
                 self.assertIn('10 exemples présentés',t4.inner_text())
                 self.assertEqual(t4.locator('.incident-series[open]').count(),0)

@@ -27,6 +27,7 @@ class TraceLines(list):
     """Lignes d'un seul segment avec calendrier partage entre analyses."""
 
     calendar = None
+    strictly_ordered = False
 
 
 class ObservationClock:
@@ -134,30 +135,34 @@ def _build_calendar(line_states):
     numbers, offsets = array('Q'), array('d')
     first_time = last_time = ''
     anchor = None
-    previous = None
+    previous_time = previous_seconds = previous_label = seconds = None
     elapsed = 0.0
     for line, text, state in line_states:
-        seconds = clock_seconds(state.timestamp_str)
+        label = state.timestamp_str
+        if label != previous_label:
+            seconds = clock_seconds(label)
+            previous_label = label
         if seconds is None:
             continue
-        current = (state.timestamp, seconds)
-        if previous is not None and current != previous:
-            delta = current[0] - previous[0]
-            # Le compteur jour du firmware peut revenir a 1 au changement de mois.
-            elapsed += delta if delta > -86400 else (seconds - previous[1]) % 86400
-        if previous != current or not numbers:
-            if not numbers:
-                first_time = state.timestamp_str
-            last_time = state.timestamp_str
+        timestamp = state.timestamp
+        if timestamp != previous_time or seconds != previous_seconds:
+            if previous_time is None:
+                first_time = label
+            else:
+                delta = timestamp - previous_time
+                # Le compteur jour du firmware peut revenir a 1 au changement de mois.
+                elapsed += delta if delta > -86400 else (seconds - previous_seconds) % 86400
+            last_time = label
             numbers.append(line)
             offsets.append(elapsed)
-        previous = current
-        match = _OPEN_DATE.search(text)
-        if match and anchor is None:
-            try:
-                anchor = (elapsed, datetime.strptime(match[1], '%d/%m/%Y') + timedelta(seconds=seconds))
-            except ValueError:
-                pass
+            previous_time, previous_seconds = timestamp, seconds
+        if anchor is None and ('ouverture de la trace' in text.lower() or not text.isascii()):
+            match = _OPEN_DATE.search(text)
+            if match:
+                try:
+                    anchor = (elapsed, datetime.strptime(match[1], '%d/%m/%Y') + timedelta(seconds=seconds))
+                except ValueError:
+                    pass
     if not numbers:
         return {'available': False, 'start': '', 'end': '', 'days': 0, 'segments': []}
     duration = max(0, offsets[-1] - offsets[0])

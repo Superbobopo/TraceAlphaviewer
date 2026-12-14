@@ -42,7 +42,7 @@ class T5DriveTests(unittest.TestCase):
                     with self.subTest(c9=c9, t4t=t4t, collective=collective):
                         found = incidents(cycle(c9=c9, t4t=t4t, collective=collective))
                         self.assertEqual(len(found), 1)
-                        self.assertEqual((found[0].severity, found[0].count), ('error', 1))
+                        self.assertEqual((found[0].severity, found[0].count), ('warning', 1))
                         self.assertEqual(found[0].metrics['cycle']['width']['c9'], c9)
                         json.dumps(found[0].metrics)
 
@@ -89,6 +89,26 @@ class T5DriveTests(unittest.TestCase):
         wrong = [(t, text.replace('IdT5:101', 'IdT5:999')) for t, text in cycle()]
         self.assertEqual(incidents(wrong), [])
 
+    def test_seuil_sur_activite_observee(self):
+        def observations(count, span, pause=False, restart=False):
+            rows = [(t, 'BOITE-LOAD') for t in range(0, int(span) + 11, 60)]
+            for index in range(count):
+                rows.extend((t + span * index / (count - 1), line)
+                            for t, line in cycle(idb=index + 1, ida=101 + index))
+            if restart:
+                rows.append((span / 2 + 30, 'version logiciel VBalpha: v1'))
+            return sorted((t + (7200 if pause and t >= 4050 else 0), line) for t, line in rows)
+
+        for count, span, pause, restart, peak in (
+                (4, 3600, False, False, 4), (5, 7200, False, False, 5),
+                (5, 7201, False, False, 4), (5, 7250, True, False, 5),
+                (5, 7100, False, True, 3)):
+            with self.subTest(count=count, span=span, pause=pause, restart=restart):
+                rows = incidents(observations(count, span, pause, restart))
+                self.assertEqual(len(rows), count)
+                self.assertEqual({row.metrics['max_2h_active_count'] for row in rows}, {peak})
+                self.assertEqual({row.severity for row in rows}, {'error' if peak >= 5 else 'warning'})
+
     def test_report_and_full_entrypoint(self):
         rows = cycle() + [(t+20, text) for t, text in cycle(idb=2, ida=102)]
         frames = frames_for(rows)
@@ -97,7 +117,7 @@ class T5DriveTests(unittest.TestCase):
         self.assertEqual(len(drive), 2)
         payload = build_report_payload(found, frames)
         group = next(item for item in payload['groups'] if item['code'] == 'T5_DRIVE_SUSPECTED')
-        self.assertEqual((group['occurrence_count'], group['field_severity']), (2, 'error'))
+        self.assertEqual((group['occurrence_count'], group['field_severity']), (2, 'warning'))
         self.assertEqual(group['metrics']['cycle_count'], 2)
         self.assertLessEqual(len(group['examples']), 10)
         self.assertTrue(all(item['detail'] and item['line'] for item in group['examples']))
@@ -146,7 +166,7 @@ class T5DriveTests(unittest.TestCase):
                                 _line_label=lambda line: f'L.{line}')
         DiagnosticPanel._show_global_summary(panel)
         self.assertIn('2 boîte(s) sans mesures T5', details.value)
-        self.assertIn('[CRITIQUE] T5 T5_DRIVE_SUSPECTED', details.value)
+        self.assertIn('[ALERTE] T5 T5_DRIVE_SUSPECTED', details.value)
         self.assertIn('Vérifier le mouvement réel de T5', details.value)
 
     def test_browser_navigation_and_pdf(self):
@@ -171,9 +191,9 @@ class T5DriveTests(unittest.TestCase):
                 page.on('pageerror', lambda error: errors.append(str(error)))
                 for index, url in enumerate((bridge.register(report), fallback.as_uri())):
                     page.goto(url)
+                    page.locator('[data-diagnostic-select^="T5_DRIVE_SUSPECTED:"]').click()
                     group = page.locator('details[data-group^="T5_DRIVE_SUSPECTED:"]')
-                    self.assertIn('Critique', group.locator(':scope > summary').inner_text())
-                    group.locator(':scope > summary').click()
+                    self.assertIn('Alerte', group.locator(':scope > summary').inner_text())
                     group.locator('.incident-series > summary').first.click()
                     self.assertIn('Absence sous le laser hauteur', group.inner_text())
                     self.assertIn('Suppression informatique', group.inner_text())
@@ -200,7 +220,7 @@ class T5DriveTests(unittest.TestCase):
                     content = '\n'.join(document[i].get_textpage().get_text_range() for i in range(len(document)))
                     document.close()
                     self.assertIn('entraînement', content)
-                    self.assertIn('CRITIQUE', content.upper())
+                    self.assertIn('ALERTE', content.upper())
                     self.assertFalse(errors, errors)
                 browser.close()
         finally:

@@ -48,6 +48,8 @@ class BlockageTests(unittest.TestCase):
         block = row.metrics['episodes'][0]
         self.assertEqual(row.severity, 'error')
         self.assertEqual(block['duration_seconds'], 120)
+        self.assertEqual(block['end_time_str'], frames_for(rows)[4].timestamp_str)
+        self.assertEqual(block['sources']['derniere erreur observee'], 5)
         self.assertTrue(block['recovered'])
         self.assertEqual(block['initialization_count'], 1)
         self.assertIn('code moteur positif sans reprise', block['sources'])
@@ -69,7 +71,7 @@ class BlockageTests(unittest.TestCase):
 
     def test_initialization_commands_pair_with_requests(self):
         row = incident([(0, ERROR), (10, 'InitMachine: demande initialisation de T4 ...'),
-                        (11, 'SendCde: envoi cde machine(1): T4I,255,25,50,0 --> Ok'),
+                        (11, 'SendCde: envoi cde machine(1): T4İ,255,25,50,0 --> Ok'),
                         (120, POSITIVE), (121, 'SendCde: envoi cde machine(1): T4I,255,25,50,0 --> Ok'),
                         (122, POSITIVE)])
         self.assertEqual(row.metrics['initialization_count'], 2)

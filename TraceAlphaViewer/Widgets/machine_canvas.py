@@ -30,6 +30,7 @@ from Models.measurement_identity import measurement_exclusion, EXCLUSION_LABELS
 from typing import Optional
 
 from Models.state import BoxInfo, MachineState
+from Models.box_navigation import box_signature
 from Models.t5_ghosts import box_size_px
 from Models.dimension_check import MEASUREMENT_STYLES, MEASUREMENT_STATUS_COLORS, measurement_label
 
@@ -567,11 +568,18 @@ class MachineCanvas(tk.Canvas):
         self._scene_items = []
         self._scene_cursor = None
         self._scene_reordered = False
+        self._tracked_box = None
+        self._tracking_hitboxes = []
+        self._tracking_arrow = None
+        self._tracking_photo = None
+        self._tracking_scale = None
         self.bind('<Motion>', self._on_motion)
         self.bind('<Leave>', self._hide_tooltip)
 
-    def update_state(self, state: MachineState) -> None:
+    def update_state(self, state: MachineState, tracked_box=None) -> None:
         self._state = state
+        self._tracked_box = tracked_box
+        self._tracking_hitboxes.clear()
         self._hide_tooltip()
         self._t5_hitboxes = []
         self._scene_cursor = 0
@@ -586,6 +594,60 @@ class MachineCanvas(tk.Canvas):
                     self.tag_raise(item)
         finally:
             self._scene_cursor = None
+        self._draw_tracking_arrow()
+
+    def _remember_tracking_box(self, stage, box, bbox):
+        if bbox and box and self._tracked_box is not None and box_signature(stage, box) == self._tracked_box:
+            self._tracking_hitboxes.append(bbox)
+
+    def _draw_tracking_arrow(self):
+        if len(self._tracking_hitboxes) != 1:
+            if self._tracking_arrow is not None:
+                self.itemconfigure(self._tracking_arrow, state='hidden')
+            return
+        x1, top, x2, _ = self._tracking_hitboxes[0]
+        x = (x1 + x2) / 2
+        tip = top - 7
+        scale = round(self.winfo_fpixels('1i') / 96, 2)
+        if self._tracking_scale != scale:
+            if self._tracking_arrow is not None:
+                self.delete(self._tracking_arrow)
+                self._tracking_arrow = None
+            self._tracking_photo = self._make_tracking_arrow(scale)
+            self._tracking_scale = scale
+        if self._tracking_photo is not None:
+            if self._tracking_arrow is None:
+                self._tracking_arrow = self.create_image(x, tip, image=self._tracking_photo,
+                                                        anchor='s', tags=('tracked_box',), state='normal')
+            else:
+                self.coords(self._tracking_arrow, x, tip)
+                self.itemconfigure(self._tracking_arrow, state='normal')
+            self.tag_raise(self._tracking_arrow)
+            return
+        coordinates = (x, tip, x - 10, tip - 12, x - 4, tip - 12, x - 4, tip - 21,
+                       x + 4, tip - 21, x + 4, tip - 12, x + 10, tip - 12)
+        if self._tracking_arrow is None:
+            self._tracking_arrow = self.create_polygon(*coordinates, fill='#ffef57',
+                                                        outline='#111122', width=2, tags=('tracked_box',),
+                                                        state='normal')
+        else:
+            self.coords(self._tracking_arrow, *coordinates)
+            self.itemconfigure(self._tracking_arrow, state='normal')
+            self.tag_raise(self._tracking_arrow)
+
+    def _make_tracking_arrow(self, scale):
+        try:
+            from PIL import Image, ImageDraw, ImageTk
+        except ImportError:
+            return None
+        width, height = max(22, round(25 * scale)) | 1, max(22, round(24 * scale))
+        factor = 4
+        image = Image.new('RGBA', (width * factor, height * factor))
+        points = ((12, 22), (2, 11), (8, 11), (8, 2), (16, 2), (16, 11), (22, 11))
+        coords = [(round(x * (width - 1) * factor / 24), round(y * height * factor / 24))
+                  for x, y in points]
+        ImageDraw.Draw(image).polygon(coords, fill='#ffdf37', outline='#253046', width=max(5, round(7 * scale)))
+        return ImageTk.PhotoImage(image.resize((width, height), Image.Resampling.LANCZOS), master=self)
 
     def _create(self, itemType, args, kw):
         if self._scene_cursor is None:
@@ -800,6 +862,7 @@ class MachineCanvas(tk.Canvas):
             cv.create_text((bx1 + bx2) // 2, (by1 + by2) // 2, text=lbl,
                            fill='#111122', font=('Consolas', 7, 'bold'),
                            width=(bx2 - bx1) - 4)
+            self._remember_tracking_box('EA', box, (bx1, by1, bx2, by2))
 
         # ── Boîte sur T3 (pT3 ≤ 0) ───────────────────────────────────────────
         if st.C5 and st.box_on_T3:
@@ -808,10 +871,11 @@ class MachineCanvas(tk.Canvas):
             scale = bw / max(T3_MM, 1)
             lg_mm = st.box_on_T3.length_mm if st.box_on_T3.length_mm > 5 else 32.0
             w_px  = max(10, int(lg_mm * scale * T3_BOX_SCALE))
-            _draw_box_h_to_x(
+            bbox = _draw_box_h_to_x(
                 cv, t3, T3_C5_X, w_px, st.box_on_T3,
                 T3_BOX_HEIGHT, 'center'
             )
+            self._remember_tracking_box('T3', st.box_on_T3, bbox)
 
         # ── Boîte sur T4 (pT4 > 0, décroît vers T5) ──────────────────────────
         t4_t5_transfer = (
@@ -857,6 +921,7 @@ class MachineCanvas(tk.Canvas):
                     text=f'idB:{st.box_on_T4.id_b}',
                     fill='#d7e6ff', font=('Consolas', 8, 'bold'), anchor='w',
                 )
+            self._remember_tracking_box('T4', st.box_on_T4, bbox)
 
         # ── Boîtes sur T5 ────────────────────────────────────────────────────
         # Coord. machine : x diminue vers la droite (butee=942), augmente vers la gauche.
@@ -881,6 +946,8 @@ class MachineCanvas(tk.Canvas):
             bbox = _draw_t5_box(cv, t5, x_px, w_px, h_px, box)
             if bbox:
                 self._t5_hitboxes.append((bbox, box))
+
+            self._remember_tracking_box('T5', box, bbox)
 
         # Indicateur encodeur T5 : pT5 est la position moteur (0→~3000mm).
         # Il est dans un repère différent des x_pos BdD → échelle propre.

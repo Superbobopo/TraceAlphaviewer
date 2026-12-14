@@ -36,7 +36,7 @@ class PerformanceTests(unittest.TestCase):
         group = build_report_payload(incidents)['groups'][0]
         self.assertEqual((group['occurrence_count'], group['incident_count']), (1510, 151))
         self.assertEqual((len(group['examples']), group['evidence_total']), (10, 1510))
-        self.assertEqual((group['examples'][0]['line'], group['examples'][-1]['line']), (1, 3010))
+        self.assertEqual((group['examples'][0]['line'], group['examples'][-1]['line']), (3010, 3001))
         self.assertLessEqual(len(group['series']), 10)
         self.assertLessEqual(len(group['incidents']), 10)
         self.assertEqual(sum(len(row.event_lines) for row in incidents), 1510)
@@ -116,10 +116,10 @@ class PaginationTests(unittest.TestCase):
             if count > 500:
                 panel._set_page(1)
                 self.wait_panel(panel)
-                self.assertEqual(next(iter(panel._line_to_event.values())).line_num, 501)
+                self.assertEqual(next(iter(panel._line_to_event.values())).line_num, count - 500)
                 panel.highlight_for_line(count)
                 self.wait_panel(panel)
-                self.assertEqual(panel._page, (count - 1) // 500)
+                self.assertEqual(panel._page, 0)
                 panel._set_belt_filter('T4')
                 self.wait_panel(panel)
                 self.assertEqual(len(panel._visible_events), count // 2)

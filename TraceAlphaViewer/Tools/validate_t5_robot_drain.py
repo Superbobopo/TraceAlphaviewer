@@ -103,7 +103,7 @@ class RobotDrainTests(unittest.TestCase):
             self.assertEqual(group['summary'],'2 demandes sur 3 jours de trace')
             self.assertIn('13/02/2026',group['trace_period'])
             self.assertIn('15/02/2026',group['trace_period'])
-            self.assertEqual([day['count'] for day in group['daily']],[2,0,0])
+            self.assertEqual([day['count'] for day in group['daily']],[0,0,2])
 
     def test_detection_and_priority(self):
         for count in (1, 5, 6, 9, 10, 11, 15):
@@ -244,13 +244,13 @@ class RobotDrainTests(unittest.TestCase):
                     alert.focus(); page.keyboard.press('Enter')
                     detail = page.locator('details[data-group^="DemVidageComplet:"]')
                     self.assertTrue(detail.evaluate('(node)=>node.open'))
-                    self.assertEqual(detail.locator(':scope > summary > div').count(), 1)
                     summary = detail.locator(':scope > summary')
                     title = summary.locator('h3').bounding_box()
-                    badges = summary.locator('.badges').bounding_box()
-                    total = summary.locator('.robot-total').bounding_box()
-                    self.assertAlmostEqual(title['x'], badges['x'], delta=1)
-                    self.assertGreaterEqual(total['y'], title['y'] + title['height'])
+                    badge = summary.locator('.badge').bounding_box()
+                    total = summary.locator('.diagnostic-metric').bounding_box()
+                    self.assertGreater(title['x'], badge['x'] + badge['width'])
+                    self.assertGreater(total['x'], title['x'])
+                    self.assertIn('18 demandes sur 5 jours', summary.inner_text())
                     self.assertIn('18 demandes sur 5 jours',alert.inner_text())
                     self.assertNotIn('13/02/2026',alert.inner_text())
                     self.assertIn('13/02/2026',detail.inner_text())
@@ -258,7 +258,7 @@ class RobotDrainTests(unittest.TestCase):
                     self.assertEqual(detail.locator('.robot-day').count(),2)
                     self.assertEqual(detail.locator('.robot-zero-day').count(),3)
                     self.assertEqual(detail.locator('.robot-day .sample').count(),10)
-                    self.assertIn('13 février 2026', detail.locator('.robot-day > summary').first.inner_text())
+                    self.assertIn('15 février 2026', detail.locator('.robot-day > summary').first.inner_text())
                     detail.locator('.robot-day > summary').first.click()
                     self.assertIn('10 exemples présentés',detail.inner_text())
                     technical = detail.locator('.sample-technical').first

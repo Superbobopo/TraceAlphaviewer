@@ -142,17 +142,17 @@ class MeasurementTests(unittest.TestCase):
         probable,uncertain=rows['probable'][0],rows['uncertain'][0]
         self.assertEqual((probable['count'],probable['total'],probable['variant_count']),(3,7,2))
         self.assertEqual((uncertain['count'],uncertain['total']),(1,7))
-        self.assertEqual([sample['id_alpha'] for sample in probable['samples']],[101,102,103])
-        self.assertEqual(probable['samples'][0]['orientation_matches'],[{'dimensions':[100,40,50],'error_mm':0}])
+        self.assertEqual([sample['id_alpha'] for sample in probable['samples']],[103,102,101])
+        self.assertEqual(probable['samples'][0]['orientation_matches'],[{'dimensions':[40,100,50],'error_mm':0}])
         self.assertEqual(probable['samples'][1]['orientation_matches'],[{'dimensions':[100,40,50],'error_mm':5}])
-        self.assertEqual(probable['samples'][2]['orientation_matches'],[{'dimensions':[40,100,50],'error_mm':0}])
+        self.assertEqual(probable['samples'][2]['orientation_matches'],[{'dimensions':[100,40,50],'error_mm':0}])
         self.assertEqual({tuple(match['dimensions']) for match in uncertain['samples'][0]['orientation_matches']},
                          {(50,40,100),(100,40,50)})
         payload=build_report_payload(build_diagnostics(frames,[]),frames)
         row=payload['orientation_references']['probable'][0]
         sample=next(sample for sample in payload['measurement_examples'] if sample['id']==row['navigation_sample_id'])
-        self.assertEqual(sample['id_alpha'],101)
-        self.assertEqual(sample['display_frame_index'],1)
+        self.assertEqual(sample['id_alpha'],103)
+        self.assertEqual(sample['display_frame_index'],3)
         self.assertNotIn('ORIENTATION',[group['code'] for group in payload['priority']])
         self.assertEqual(payload['measurements'],result['summary'])
         for field,value in (('camera_identity_line',0),('measurement_status','c9_error'),
@@ -208,18 +208,18 @@ class MeasurementTests(unittest.TestCase):
                                        ('measured_t5_width_mm','width','width',0),
                                        ('measured_t5_height_mm','height','height',1)):
             with self.subTest(axis=axis):
-                frames=samples(8,0)
-                tolerance=2 if axis=='height' else 3
-                for frame,delta in zip(frames,(-1,1,-2,2,-3,3,-4,4)):
+                frames=samples(9,0)
+                tolerance=3
+                for frame,delta in zip(frames,(-4,-3,-2,-1,0,1,2,3,4)):
                     box=frame.boxes_on_T5[0]
                     setattr(box,field,getattr(box,field)+delta)
                     _classify_alpha_measurement(box)
                     self.assertEqual(box.measurement_status,status if abs(delta)>tolerance else 'ok')
                 analysis=analyze_measurements(frames)
                 values=analysis['summary']['axes'][axis]
-                self.assertEqual((values['all']['within_count'],values['all']['outside_count']),(4,4) if axis=='height' else (6,2))
-                self.assertEqual((values['anomalies']['under_count'],values['anomalies']['over_count']),(2,2) if axis=='height' else (1,1))
-                self.assertEqual((values['anomalies']['mean_signed'],values['anomalies']['mean_abs']),(0,3.5) if axis=='height' else (0,4))
+                self.assertEqual((values['all']['within_count'],values['all']['outside_count']),(7,2))
+                self.assertEqual((values['anomalies']['under_count'],values['anomalies']['over_count']),(1,1))
+                self.assertEqual((values['anomalies']['mean_signed'],values['anomalies']['mean_abs']),(0,4))
                 for side,delta in (('under',-4),('over',4)):
                     self.assertEqual(analysis['references'][axis][side][0]['samples'][0]['deltas'][index],delta)
         frames=samples(1,4)
@@ -279,8 +279,8 @@ class MeasurementTests(unittest.TestCase):
                         self.assertEqual(frequent_reset['priority'][0]['code'],'ALPHA_CARD_RESET')
 
     def test_height_threshold_and_global_union(self):
-        frames=samples(5,0)
-        for frame,delta in zip(frames,(-3,3,-4,4,0)):
+        frames=samples(7,0)
+        for frame,delta in zip(frames,(-4,-3,-2,2,3,4,0)):
             frame.boxes_on_T5[0].measured_t5_height_mm+=delta
             _classify_alpha_measurement(frame.boxes_on_T5[0])
         box=frames[-1].boxes_on_T5[0]
@@ -289,15 +289,15 @@ class MeasurementTests(unittest.TestCase):
         _classify_alpha_measurement(box)
         analysis=analyze_measurements(frames)
         summary=analysis['summary']
-        self.assertEqual(summary['tolerances_mm'],{'length':3,'width':3,'height':2})
-        self.assertEqual(summary['global']['outside_count'],5)
-        self.assertEqual(summary['axes']['height']['tolerance_mm'],2)
-        self.assertEqual(summary['axes']['height']['anomalies']['count'],4)
+        self.assertEqual(summary['tolerances_mm'],{'length':3,'width':3,'height':3})
+        self.assertEqual(summary['global']['outside_count'],3)
+        self.assertEqual(summary['axes']['height']['tolerance_mm'],3)
+        self.assertEqual(summary['axes']['height']['anomalies']['count'],2)
         self.assertEqual(len(build_diagnostics(frames,[])),3)
         height=next(i for i in build_diagnostics(frames,[]) if i.code=='T5_HEIGHT')
-        self.assertIn('hauteur > 2 mm',height.summary)
+        self.assertIn('hauteur > 3 mm',height.summary)
         payload=build_report_payload(build_diagnostics(frames,[]),frames)
-        self.assertEqual(payload['measurements']['axes']['height']['tolerance_mm'],2)
+        self.assertEqual(payload['measurements']['axes']['height']['tolerance_mm'],3)
         for sample in payload['measurement_examples']:
             self.assertEqual(sample['tolerances_mm'],summary['tolerances_mm'])
 
@@ -357,7 +357,7 @@ class MeasurementTests(unittest.TestCase):
                 self.assertEqual(result['summary']['comparable_count'],0)
                 self.assertEqual(result['summary']['excluded']['reference_conflict'],1)
 
-    def test_worst_measurement_ties_use_axis_source_then_cycle(self):
+    def test_latest_measurement_ties_use_complete_frame(self):
         frames=samples(3,5)
         for frame,line in zip(frames,(30,10,10)):
             box=frame.boxes_on_T5[0]
@@ -366,11 +366,11 @@ class MeasurementTests(unittest.TestCase):
             box.measured_t5_line=40
         analysis=analyze_measurements(frames)
         row=analysis['references']['length']['over'][0]
-        self.assertEqual([s['cycle'] for s in row['samples']],[2,3,1])
+        self.assertEqual([s['cycle'] for s in row['samples']],[3,2,1])
         payload=build_report_payload(build_diagnostics(frames,[]),frames)
         exported=payload['measurement_references']['length']['over'][0]
         sample=next(s for s in payload['measurement_examples'] if s['id']==exported['navigation_sample_id'])
-        self.assertEqual((sample['cycle'],sample['sources']['length']),(2,10))
+        self.assertEqual((sample['cycle'],sample['sources']['length']),(3,10))
 
     def test_unknown_camera_result_then_successful_cb2_reidentification(self):
         state,ctx=MachineState(C5=1),{}
@@ -823,6 +823,8 @@ class MeasurementTests(unittest.TestCase):
 
     def test_colors_and_c9_priority(self):
         self.assertEqual(len(MEASUREMENT_STYLES), 8)
+        self.assertEqual(MEASUREMENT_STYLES['ok'][1], 'Conforme (±3 mm)')
+        self.assertEqual(MEASUREMENT_STYLES['height'][1], 'Hauteur LzB >3 mm')
         self.assertEqual([measurement_status_from_code(c) for c in ('', 'ORIENTATION', 'T4_LENGTH', 'T5_WIDTH', 'T5_HEIGHT', 'GLOBAL')],
                          ['ok', 'orientation', 'length', 'width', 'height', 'multiple'])
         box = samples(1)[0].boxes_on_T5[0]
@@ -915,7 +917,8 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(len(group['representative_ids']), 3)
         self.assertEqual(group['measurement_stats'], payload['measurements'])
         self.assertEqual(incidents[0].measurement_stats, payload['measurements'])
-        self.assertEqual(group['examples'][0]['context'][0]['line'], 1)
+        self.assertEqual([s['line'] for s in group['examples']], sorted((s['line'] for s in group['examples']), reverse=True))
+        self.assertEqual(group['examples'][-1]['context'][0]['line'], 1)
         fallback = build_diagnostic_report_html(incidents, frames)
         self.assertNotIn('</script><script>alert(', fallback)
         self.assertIn('Voir dans AlphaViewer', fallback)
@@ -1155,7 +1158,7 @@ class BridgeTests(unittest.TestCase):
                 thread = threading.Thread(target=request)
                 thread.start()
                 target, done, reply = bridge.commands.get(timeout=3)
-                self.assertEqual(target['line'], 1)
+                self.assertEqual(target['line'], 4)
                 reply.update(ok=True, line=target['line'])
                 done.set()
                 thread.join(5)

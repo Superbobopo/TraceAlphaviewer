@@ -16,6 +16,9 @@ def main() -> None:
     for script in sorted(directory.glob('validate_*.py')):
         if script.name == Path(__file__).name:
             continue
+        if script.name in {'validate_native_parser.py', 'validate_native_folder.py'}:
+            print('Controle Rust historique exclu : Python est le moteur de reference', flush=True)
+            continue
         if script.name == 'validate_exe.py' and not args.exe:
             print('Executable exclu : validation uniquement sur demande explicite avec --exe',flush=True)
             continue

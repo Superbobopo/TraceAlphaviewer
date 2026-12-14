@@ -117,6 +117,8 @@ def _analyze_signal(line_states, sensor):
             close_episode('Interruption des observations supérieure à deux minutes')
         if pending and (line - pending['line'] > 3 or state.timestamp - pending['time'] > 2):
             pending = None
+        if not facts:
+            continue
         if facts & _RESTART_FLAG:
             close_episode('Redémarrage logiciel')
             pending = None
@@ -130,6 +132,9 @@ def _analyze_signal(line_states, sensor):
         complete = facts & 7 == 7
         if not (idle_active or progress or relaunch or (facts & _CAPTEURS_FLAG and pending)
                 or (t2 and complete) or (current and (initialization or drain_end))):
+            continue
+        if current is None and not (relaunch or (facts & _CAPTEURS_FLAG and pending)
+                                    or (t2 and complete and not (idle_active or progress))):
             continue
         sensors = {key: int(bool(facts & (bit << 6))) for key, bit in _SENSOR_BITS.items() if facts & bit}
         obs = observation(line, text, state)
@@ -226,7 +231,5 @@ def _analyze_signal(line_states, sensor):
         examples.append({'line': target['line'], 'time_str': target['display_time'],
                          'display_time_str': target['display_time'], 'box': '', 'barcode': '',
                          'detail': detail, 'sources': sources, 'episode': index})
-    # Les preuves bloquantes et les longues sequences restent visibles dans la limite d'export.
-    selected = sorted(range(len(episodes)), key=lambda i: (
-        not bool(episodes[i]['blocks']), -(episodes[i]['last']['time'] - episodes[i]['first']['time'])))[:10]
-    return metrics, [examples[i] for i in sorted(selected)]
+    # Les métriques restent complètes ; seules les dernières preuves sont retenues.
+    return metrics, sorted(examples, key=lambda row: row['line'], reverse=True)[:10]

@@ -13,7 +13,7 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'TraceAlphaViewer'))
 from Models.diagnostic import build_diagnostics, _camera_stats, _frame_line_states
 from Models.identification_analysis import identification_cycles
-from Models.trace_observations import analyze_motor_communication, analyze_code_modes, OBSERVATION_CODES
+from Models.trace_observations import analyze_motor_communication, analyze_code_modes, analyze_turntable, OBSERVATION_CODES
 from Models.diagnostic_report import build_report_payload,write_diagnostic_report,build_diagnostic_report_html
 from Tools.validate_c2_signal import frames_for
 
@@ -22,6 +22,8 @@ OK="Comm. OK sur StepMotors après le 2ème essai. cde:'IX'"
 FAULT="DEFAUT de Comm. StepMotors sur cde:'IX'"
 CONNECT='Connexion socket DEMO port 9762 StepMotors... .Ok'
 MODE123='idCB1: demande prise photos puis décodages (codes autorisés:123 arrêt sur:1)'
+TURNTABLE='OMEGA:MOT-AUX@R@12@1@20@800@@10@10@@Y'
+TURNTABLE_OK='réponse envoyée: ALPHA:MOT-AUX@Ok'
 
 
 def dp_rows(start=0,id_b=8,id_a=31191,recover=False,final=True,placeholder=False):
@@ -50,10 +52,43 @@ def fixture():
              (4,'-> port WINSOCK non ouvert (StepMotors), demande sa réouverture ...'),(5,CONNECT),
              (5.1,'InitMachine: demande initialisation de T0 ...'),(5.2,'InitMachine: demande initialisation de T5 ...')]
             +dp_rows(start=10)+[(40,MODE123.replace('CB1','CB2')),(41,MODE123.replace(':123',':1')),
-                               (42,MODE123.replace('CB1','CB2').replace(':123',':1'))])
+                               (42,MODE123.replace('CB1','CB2').replace(':123',':1')),
+                               (43,TURNTABLE),(43.3,TURNTABLE_OK)])
 
 
 class ObservationTests(unittest.TestCase):
+    def test_turntable_responses_and_boundaries(self):
+        rows = [(0,TURNTABLE_OK),(1,TURNTABLE),(1.3,TURNTABLE_OK),
+                (7,TURNTABLE),(7.1,'ALPHA:MOT-AUX@Nok'),
+                (10,TURNTABLE),(16,TURNTABLE_OK),(20,TURNTABLE),
+                (21,'version logiciel VBalpha: FICTIF'),(22,TURNTABLE_OK),
+                (23,TURNTABLE),(24,TURNTABLE.replace('@12@','@13@')),(25,TURNTABLE_OK),
+                (26,TURNTABLE)]
+        frames = frames_for(rows)
+        metrics = analyze_turntable(_frame_line_states(frames))
+        self.assertEqual([metrics[key] for key in ('episode_count','accepted_count','refused_count','unconfirmed_count')],
+                         [6,1,1,4])
+        incident = next(row for row in build_diagnostics(frames,[]) if row.code=='TURNTABLE_COMMAND')
+        self.assertEqual(incident.severity,'warning')
+        self.assertEqual(incident.examples[1]['sources']['réponse Alpha'],5)
+        frames = frames_for([(44.9,TURNTABLE),(44.0,TURNTABLE_OK)])
+        self.assertEqual(analyze_turntable(_frame_line_states(frames))['accepted_count'],1)
+
+    def test_turntable_report_keeps_early_refusal_and_terminal_unconfirmed(self):
+        rows = [(0,TURNTABLE),(0.5,'ALPHA:MOT-AUX@Err')]
+        for i in range(1,13):
+            rows.extend(((2*i,TURNTABLE),(2*i+0.5,TURNTABLE_OK)))
+        frames = frames_for(rows)
+        payload = build_report_payload(build_diagnostics(frames,[]),frames)
+        group = next(row for row in payload['groups'] if row['code']=='TURNTABLE_COMMAND')
+        self.assertEqual((group['evidence_total'],group['displayed_example_count']),(13,10))
+        self.assertTrue(any('Réponse négative' in row['detail'] for row in group['examples']))
+        frames = frames_for([(0,TURNTABLE)])
+        payload = build_report_payload(build_diagnostics(frames,[]),frames)
+        group = next(row for row in payload['groups'] if row['code']=='TURNTABLE_COMMAND')
+        self.assertEqual(group['severity'],'info')
+        self.assertFalse(any(row['code']=='TURNTABLE_COMMAND' for row in payload['priority']))
+
     def test_motor_retries_failures_reconnection_and_shutdown(self):
         def analyze(rows):return analyze_motor_communication(_frame_line_states(frames_for(rows)))
         self.assertEqual(analyze([(0,CONNECT),(1,'ferme TCPIP(0) StepMotors')]),[])
@@ -118,7 +153,8 @@ class ObservationTests(unittest.TestCase):
         helper=FolderGroupsTests();helper.setUp()
         try:
             sources=[]
-            for index,rows in enumerate((fixture(),[(0,OK)]+dp_rows(start=5,final=False,recover=True))):
+            for index,rows in enumerate((fixture()+[(44,TURNTABLE)],
+                                         [(0,OK),(1,TURNTABLE_OK)]+dp_rows(start=5,final=False,recover=True))):
                 sources.append(helper.source(f'observation-{index}',f'2026-10-{21+index}T09:00:00',
                     [text for _,text in rows],times=[seconds for seconds,_ in rows]))
             result=analyze_group(sources,helper.root/'combined')
@@ -126,6 +162,9 @@ class ObservationTests(unittest.TestCase):
             self.assertEqual((dp.metrics['confirmed_count'],dp.metrics['recovered_count']),(1,1))
             motor=next(row for row in result['diagnostics'] if row.code=='MOTOR_COMM')
             self.assertEqual(motor.metrics['recovered_episode_count'],0)
+            turntable = next(row for row in result['diagnostics'] if row.code=='TURNTABLE_COMMAND')
+            self.assertEqual((turntable.count,turntable.metrics['accepted_count'],turntable.metrics['unconfirmed_count']),
+                             (2,1,1))
             with FrameStore(result['store']) as frames:
                 groups=build_report_payload(result['diagnostics'],frames)['groups']
                 for group in groups:
@@ -198,9 +237,10 @@ class ObservationTests(unittest.TestCase):
                         self.assertLess(page.locator('.camera-panel > summary').bounding_box()['height'],30)
                         for code in OBSERVATION_CODES:
                             detail=page.locator(f'details[data-group^="{code}:"]')
-                            detail.locator('> summary').click()
+                            page.locator(f'[data-diagnostic-select^="{code}:"]').click()
                             for series in detail.locator('.incident-series').all():series.evaluate('(node)=>node.open=true')
                             self.assertTrue(detail.locator('.sample').count())
+                        page.locator('[data-diagnostic-select^="DP_MISSING:"]').click()
                         technical=page.locator('details[data-group^="DP_MISSING:"] .sample-technical').first
                         technical.evaluate('(node)=>node.open=true')
                         link=technical.locator('[data-source-navigate]').first
@@ -219,7 +259,8 @@ class ObservationTests(unittest.TestCase):
                         path=Path(directory)/'rapport.pdf';download.value.save_as(path)
                         pdf=pdfium.PdfDocument(path)
                         text='\n'.join(pdf[i].get_textpage().get_text_range() for i in range(len(pdf)))
-                        for expected in ('Communication moteurs','Péremption absente','mode 123','reconnecté','CIP'):
+                        for expected in ('Communication moteurs','Péremption absente','mode 123','reconnecté','CIP',
+                                         'Plateau tournant','acquittée'):
                             self.assertIn(expected,text)
                         pdf.close()
                         page.set_viewport_size({'width':1440,'height':1000})

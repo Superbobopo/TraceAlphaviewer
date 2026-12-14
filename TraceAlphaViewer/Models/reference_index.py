@@ -190,13 +190,39 @@ def _mark_robot_take(
 class ReferenceCollector:
     """Indexe les cycles pendant le parcours commun du segment."""
 
-    def __init__(self):
+    def __init__(self, *, ordered_frames=False):
         self.records, self.alias_to_key, self.active_keys = {}, {}, set()
         self._previous_values = None
         self._repeat_records = None
+        self._ordered_frames = ordered_frames
+        self._pending_line = 0
+        self._pending_time = ''
         self.current_stage_keys = ()
 
-    def consume(self, frame):
+    def _refresh_repeated_records(self, frame):
+        if self._ordered_frames:
+            self._pending_line = frame.line_num
+            self._pending_time = frame.timestamp_str
+            return
+        for record in self._repeat_records:
+            if frame.line_num and (not record.first_line or frame.line_num < record.first_line):
+                record.first_line, record.first_time_str = frame.line_num, frame.timestamp_str
+            if frame.line_num and frame.line_num >= record.last_line:
+                record.last_line, record.last_time_str = frame.line_num, frame.timestamp_str
+
+    def _finish_repeated_records(self):
+        if self._pending_line:
+            for record in self._repeat_records:
+                record.last_line = self._pending_line
+                record.last_time_str = self._pending_time
+            self._pending_line = 0
+
+    def consume(self, frame, *, boxes_unchanged=False):
+        if not (self.active_keys or frame.box_in_EA or frame.box_on_T3 or frame.box_on_T4 or frame.boxes_on_T5):
+            return
+        if boxes_unchanged and self._repeat_records is not None:
+            self._refresh_repeated_records(frame)
+            return
         boxes = [(stage, box) for stage, box in (
             ('EA', frame.box_in_EA), ('T3', frame.box_on_T3), ('T4', frame.box_on_T4),
             *(('T5', box) for box in frame.boxes_on_T5))
@@ -204,39 +230,20 @@ class ReferenceCollector:
         values = tuple((stage, box.id_alpha, box.id_b, box.barcode, box.source_ref, box.name)
                        for stage, box in boxes)
         if self._repeat_records is not None and values == self._previous_values:
-            for record in self._repeat_records:
-                if frame.line_num and (not record.first_line or frame.line_num < record.first_line):
-                    record.first_line, record.first_time_str = frame.line_num, frame.timestamp_str
-                if frame.line_num and frame.line_num >= record.last_line:
-                    record.last_line, record.last_time_str = frame.line_num, frame.timestamp_str
+            self._refresh_repeated_records(frame)
             return
+        self._finish_repeated_records()
         records, alias_to_key, active_keys = self.records, self.alias_to_key, self.active_keys
         changes = [False]
         current_keys: set[str] = set()
         stage_keys = []
-        for stage, box in (
-            ('EA', frame.box_in_EA),
-            ('T3', frame.box_on_T3),
-            ('T4', frame.box_on_T4),
-        ):
-            # Les boites sans alias seraient eliminees de la liste finale.
-            if box is None or not (box.id_alpha or box.id_b or box.barcode or box.source_ref):
-                continue
+        for stage, box in boxes:
             record = _record_for_box(records, alias_to_key, box, active_keys | current_keys, changes)
             if (box.id_alpha and not record.id_alpha) or (box.id_b and not record.id_b):
                 changes[0] = True
             _update_record(record, box, stage, frame)
             current_keys.add(record.key)
             stage_keys.append((stage, record.key))
-        for box in frame.boxes_on_T5:
-            if not (box.id_alpha or box.id_b or box.barcode or box.source_ref):
-                continue
-            record = _record_for_box(records, alias_to_key, box, active_keys | current_keys, changes)
-            if (box.id_alpha and not record.id_alpha) or (box.id_b and not record.id_b):
-                changes[0] = True
-            _update_record(record, box, 'T5', frame)
-            current_keys.add(record.key)
-            stage_keys.append(('T5', record.key))
         # Un passage sans mutation des entrees du matching est un point fixe.
         # A valeurs identiques, les memes alias/candidats produiront les memes fiches.
         stable = not changes[0] and active_keys == current_keys
@@ -246,6 +253,7 @@ class ReferenceCollector:
         self._repeat_records = [records[key] for key in current_keys] if stable else None
 
     def finish(self, events):
+        self._finish_repeated_records()
         records, alias_to_key = self.records, self.alias_to_key
         for event in events:
             if event.kind == 'BOITE' and (

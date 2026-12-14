@@ -16,6 +16,7 @@ Layout (fidèle au PNG Layout_app) :
 from __future__ import annotations
 
 import bisect
+from Models.occurrence_order import recent_proofs, latest_incident_line
 import copy
 import math
 import os
@@ -32,6 +33,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 from Models.diagnostic import DiagnosticIncident, build_diagnostics
+from Models.box_navigation import playback_discontinuity
 from Models.reference_index import ReferenceRecord, build_reference_records
 from Models.state import MachineEvent, MachineState
 from Models.frame_store import FrameStore
@@ -46,7 +48,8 @@ from Widgets.trace_panel import TracePanel
 from Models.loading_progress import ProgressEmitter, VIEW_SEGMENT
 
 PLAY_DELAY_DEFAULT = 300   # ms entre frames en lecture auto
-PLAY_INTERP_MAX_STEPS = 5
+PLAY_INTERP_INTERVAL = 0.025
+PLAY_PANEL_INTERVAL = 0.125
 T5_DISCRETE_MARKERS = (
     'MAJ (BUTEE-T5)',
     'MAJ (APRES-MESURE-LARG)',
@@ -65,6 +68,7 @@ SPEED_MAX = 10.0
 SPEED_SLIDER_MIN = math.log2(SPEED_MIN)
 SPEED_SLIDER_MAX = math.log2(SPEED_MAX)
 NAV_BAR_H = 42
+PROOF_BAR_H = 34
 RESIZE_HANDLE_H = 7
 
 
@@ -92,27 +96,27 @@ class TraceView(BaseView):
         self._filepath    = filepath
         self._report_bridge = None
         self._bridge_job = None
-        self._frames      = frames
         self._return_view = return_view
         self._on_close    = on_close
         self._load_session = load_session
         self._owns_load_session = owns_load_session
         self._source_name = source_name or os.path.basename(filepath)
         self._prepared = False
-        self._navigation = navigation or {}
+        self._structure_prepared = False
         self.preparation_timings = {}
         self._preloaded_trace = preloaded_trace
-        self._events      = events if events is not None else self._collect_events(frames)
-        self._diagnostics = diagnostics if diagnostics is not None else build_diagnostics(frames, self._events)
-        self._references  = references if references is not None else build_reference_records(frames, self._events)
-        self._error_events = self._navigation.get('error_events') if 'error_events' in self._navigation else (
-            [e for e in self._events if e.severity == 'error']
-            + self._diagnostic_error_events(self._diagnostics)
-        )
+        self._set_analysis_data(frames, events, diagnostics, references, navigation)
         self._idx         = 0
         self._playing     = False
         self._play_job: Optional[str] = None
         self._play_delay  = PLAY_DELAY_DEFAULT
+        self._play_transition = None
+        self._shown_state = None
+        self._panels_sync_at = 0.0
+        self._panels_pending = False
+        self._preview_target = None
+        self._tracking_spans = ()
+        self._tracking_starts = ()
         self._details_visible = True
         self._current_error_line: Optional[int] = None
         self._details_height = 280
@@ -120,6 +124,18 @@ class TraceView(BaseView):
         self._resize_job: Optional[str] = None
         self._drag_start_y = 0
         self._drag_start_details_height = self._details_height
+        tk.Misc.bind(self, '<Configure>', self._on_view_resize, add='+')
+
+    def _set_analysis_data(self, frames, events, diagnostics, references, navigation):
+        self._frames = frames
+        self._navigation = navigation or {}
+        self._events = events if events is not None else self._collect_events(frames)
+        self._diagnostics = diagnostics if diagnostics is not None else build_diagnostics(frames, self._events)
+        self._references = references if references is not None else build_reference_records(frames, self._events)
+        self._error_events = self._navigation.get('error_events') if 'error_events' in self._navigation else (
+            [event for event in self._events if event.severity == 'error']
+            + self._diagnostic_error_events(self._diagnostics)
+        )
 
         # Table de correspondance fichier-ligne → index frame (tri croissant)
         # Chaque entrée = (line_num_fichier, frame_idx)
@@ -127,7 +143,6 @@ class TraceView(BaseView):
             [(f.line_num, i) for i, f in enumerate(frames)],
             key=lambda x: x[0]
         )
-        tk.Misc.bind(self, '<Configure>', self._on_view_resize, add='+')
 
     def _on_view_resize(self, event):
         if event.widget is self and hasattr(self, '_bottom_pane') and self._bottom_pane.winfo_exists():
@@ -151,9 +166,9 @@ class TraceView(BaseView):
             if incident.code != 'T5_STALE_UNMEASURED_BOX' or incident.severity != 'error':
                 continue
             events.append(MachineEvent(
-                line_num=incident.first_line,
-                timestamp=incident.start_time,
-                timestamp_str=incident.start_time_str,
+                line_num=latest_incident_line(incident),
+                timestamp=incident.end_time,
+                timestamp_str=incident.end_time_str,
                 severity='error',
                 kind='DIAG',
                 title=f'{incident.title} ({incident.code})',
@@ -174,8 +189,16 @@ class TraceView(BaseView):
             self._go_to(0)
         self._diagnostic_panel.prepare_web_report()
 
+    def prepare_structure(self) -> None:
+        """Construit les commandes et le schéma qui ne dépendent pas des analyses."""
+        self._build_split_layout(build_children=False, pack_main=False)
+        self._build_middle(self._middle_pane, build_panels=False)
+        self._build_bottom(self._bottom_pane, build_trace=False)
+        self._structure_prepared = True
+
     def prepare(self, on_ready, on_error=None, on_progress=None) -> None:
         started = time.perf_counter()
+        layout_delay = 0 if self._structure_prepared else 5
         progress = ProgressEmitter(lambda _kind, payload: on_progress(payload), segment=VIEW_SEGMENT)
         def report(task, completed, state='running'):
             if on_progress:
@@ -193,20 +216,32 @@ class TraceView(BaseView):
             self.preparation_timings['texte_brut'] = time.perf_counter() - raw_started
 
         def layout():
-            self._build_split_layout(build_children=False)
+            if self._structure_prepared:
+                self._main_pane.pack(fill='both', expand=True, side='top')
+            else:
+                self._build_split_layout(build_children=False)
             report('Disposition du viewer', 2)
-            self.after(5, self.preparation_step, middle, on_error)
+            self.after(layout_delay, self.preparation_step, middle, on_error)
 
         def middle():
             tick = time.perf_counter()
-            self._build_middle(self._middle_pane)
+            if self._structure_prepared:
+                self._build_analysis_tabs(self._analysis_frame)
+            else:
+                self._build_middle(self._middle_pane)
             self.preparation_timings['panneaux'] = time.perf_counter() - tick
             report('Panneaux du viewer', 3)
-            self.after(5, self.preparation_step, bottom, on_error)
+            self.after(layout_delay, self.preparation_step, bottom, on_error)
 
         def bottom():
             tick = time.perf_counter()
-            self._build_bottom(self._bottom_pane)
+            if self._structure_prepared:
+                last = max(1, len(self._frames) - 1)
+                self._slider.configure(to=last, number_of_steps=last)
+                self._lbl_error_pos.configure(text=self._error_pos_text())
+                self._build_trace_area(self._details_frame)
+            else:
+                self._build_bottom(self._bottom_pane)
             self.preparation_timings['player'] = time.perf_counter() - tick
             report('Commandes du viewer', 4)
             nonlocal raw_started
@@ -240,9 +275,10 @@ class TraceView(BaseView):
                 self.preparation_timings['total'] = time.perf_counter() - started
                 on_ready()
 
-        self.after(5, self.preparation_step, layout, on_error)
+        self.after(layout_delay, self.preparation_step, layout, on_error)
 
     def destroy(self) -> None:
+        self._stop_playback(refresh=False)
         if self._preloaded_trace is not None:
             self._preloaded_trace.destroy()
             self._preloaded_trace = None
@@ -254,7 +290,7 @@ class TraceView(BaseView):
     def hide(self) -> None:
         self._close_report_bridge()
         super().hide()
-        self._stop_playback()
+        self._stop_playback(refresh=False)
         if self._resize_job:
             self.after_cancel(self._resize_job)
             self._resize_job = None
@@ -265,6 +301,19 @@ class TraceView(BaseView):
         bar = ctk.CTkFrame(self, fg_color=UI_COLORS['surface'], height=38, corner_radius=0)
         bar.pack(fill='x', side='top')
         bar.pack_propagate(False)
+
+        ctk.CTkButton(bar, text='✕ Fermer', width=80, height=28,
+                      fg_color=UI_COLORS['control'], hover_color='#aa2233',
+                      text_color='#cc8888', font=('Consolas', 11),
+                      command=self._close).pack(side='right', padx=8, pady=4)
+        self._omega_toolbar_btn = None
+        if isinstance(self._frames, FrameStore) and (
+                self._frames.source_metadata.get('filepath') or self._frames.source_metadata.get('sources')):
+            self._omega_toolbar_btn = ctk.CTkButton(
+                bar, text='Joindre Oméga…', width=134, height=28, state='disabled',
+                font=('Segoe UI', 12, 'bold'), fg_color=UI_COLORS['selected'],
+                hover_color=UI_COLORS['selected_hover'], text_color=UI_COLORS['text'])
+            self._omega_toolbar_btn.pack(side='right', padx=(8, 0), pady=4)
 
         fname = self._source_name
         ctk.CTkLabel(bar, text=f'  {fname}',
@@ -295,15 +344,11 @@ class TraceView(BaseView):
                                        text_color='#ffaa44')
         self._lbl_line.pack(side='left', padx=8)
 
-        ctk.CTkButton(bar, text='✕ Fermer', width=80, height=28,
-                      fg_color=UI_COLORS['control'], hover_color='#aa2233',
-                      text_color='#cc8888', font=('Consolas', 11),
-                      command=self._close).pack(side='right', padx=8, pady=4)
-
     # ── Zone centrale : graphique (gauche) + état capteurs/tapis (droite) ─────
-    def _build_split_layout(self, build_children=True) -> None:
+    def _build_split_layout(self, build_children=True, *, pack_main=True) -> None:
         self._main_pane = ctk.CTkFrame(self, fg_color=UI_COLORS['background'], corner_radius=0)
-        self._main_pane.pack(fill='both', expand=True, side='top')
+        if pack_main:
+            self._main_pane.pack(fill='both', expand=True, side='top')
 
         self._bottom_pane = ctk.CTkFrame(
             self._main_pane,
@@ -325,7 +370,8 @@ class TraceView(BaseView):
     def _bottom_total_height(self) -> int:
         details_h = self._details_height if self._details_visible else 0
         handle_h = RESIZE_HANDLE_H if self._details_visible else 0
-        return NAV_BAR_H + (handle_h + details_h) / self._get_widget_scaling()
+        proof_h = PROOF_BAR_H if self._preview_target else 0
+        return NAV_BAR_H + proof_h + (handle_h + details_h) / self._get_widget_scaling()
 
     def _current_bottom_height(self) -> int:
         if not hasattr(self, '_details_frame') or not self._details_visible:
@@ -338,12 +384,13 @@ class TraceView(BaseView):
             return
 
         scale = self._get_widget_scaling()
-        available = self.winfo_height() - (38 + NAV_BAR_H + 12) * scale - CANVAS_H - RESIZE_HANDLE_H - 8
+        proof_h = PROOF_BAR_H if self._preview_target else 0
+        available = self.winfo_height() - (38 + NAV_BAR_H + proof_h + 12) * scale - CANVAS_H - RESIZE_HANDLE_H - 8
         maximum = max(100, int(available)) if self.winfo_height() > 1 else bottom_height
         self._details_height = min(maximum, max(100, int(bottom_height)))
         if self._details_visible:
             self._details_frame.configure(height=self._details_height / scale)
-            self._bottom_pane.configure(height=self._bottom_total_height())
+        self._bottom_pane.configure(height=self._bottom_total_height())
 
     def _start_details_resize(self, event) -> None:
         self._drag_start_y = event.y_root
@@ -367,7 +414,7 @@ class TraceView(BaseView):
         if hasattr(self, '_bottom_pane') and self._bottom_pane.winfo_exists():
             self.after_idle(lambda: self._set_bottom_height(self._details_height))
 
-    def _build_middle(self, parent) -> None:
+    def _build_middle(self, parent, *, build_panels=True) -> None:
         mid = ctk.CTkFrame(parent, fg_color=UI_COLORS['background'], corner_radius=0)
         mid.pack(fill='both', expand=True)
 
@@ -379,12 +426,12 @@ class TraceView(BaseView):
         self._machine_canvas = MachineCanvas(canvas_frame, width=CANVAS_W, height=CANVAS_H)
         self._machine_canvas.pack(padx=2, pady=2)
 
-        analysis_frame = ctk.CTkFrame(mid, fg_color=UI_COLORS['background'], corner_radius=0)
-        analysis_frame.pack(side='right', fill='both', expand=True, padx=(3, 6), pady=6)
-        self._build_analysis_tabs(analysis_frame)
+        self._analysis_frame = ctk.CTkFrame(mid, fg_color=UI_COLORS['background'], corner_radius=0)
+        self._analysis_frame.pack(side='right', fill='both', expand=True, padx=(3, 6), pady=6)
+        self._build_analysis_tabs(self._analysis_frame, build_panels=build_panels)
 
     # ── Zone bas : navigation + trace complète ────────────────────────────────
-    def _build_bottom(self, parent) -> None:
+    def _build_bottom(self, parent, *, build_trace=True) -> None:
         bottom = ctk.CTkFrame(parent, fg_color=UI_COLORS['panel'], corner_radius=0)
         bottom.pack(fill='both', expand=True)
 
@@ -393,6 +440,7 @@ class TraceView(BaseView):
                                 height=42, corner_radius=0)
         nav_bar.pack(fill='x', side='top')
         nav_bar.pack_propagate(False)
+        self._navigation_bar = nav_bar
 
         btn_cfg = dict(width=36, height=30, fg_color=UI_COLORS['control'],
                        hover_color=UI_COLORS['hover'], font=('Consolas', 13),
@@ -471,6 +519,15 @@ class TraceView(BaseView):
                                            text_color='#cc7777', width=62)
         self._lbl_error_pos.pack(side='right', padx=(4, 8))
 
+        self._proof_bar = ctk.CTkFrame(bottom, fg_color=UI_COLORS['surface'], height=PROOF_BAR_H, corner_radius=0)
+        self._proof_bar.pack_propagate(False)
+        self._proof_label = ctk.CTkLabel(self._proof_bar, text='', text_color=UI_COLORS['text'])
+        self._proof_label.pack(side='left', padx=8)
+        ctk.CTkButton(self._proof_bar, text='Aller à la preuve', width=118, height=24,
+                      command=self._go_to_proof).pack(side='right', padx=(0, 8), pady=4)
+        ctk.CTkButton(self._proof_bar, text='Effacer le repère', width=112, height=24,
+                      fg_color=UI_COLORS['control'], command=self._clear_preview).pack(side='right', padx=8)
+
         self._resize_handle = tk.Frame(bottom, bg=UI_COLORS['border'], height=RESIZE_HANDLE_H, cursor='sb_v_double_arrow')
         self._resize_handle.pack(fill='x', side='top')
         self._resize_handle.bind('<ButtonPress-1>', self._start_details_resize)
@@ -479,7 +536,8 @@ class TraceView(BaseView):
         self._details_frame = ctk.CTkFrame(bottom, fg_color=UI_COLORS['background'], corner_radius=0)
         self._details_frame.pack(fill='both', expand=True, side='top')
         self._details_frame.pack_propagate(False)
-        self._build_trace_area(self._details_frame)
+        if build_trace:
+            self._build_trace_area(self._details_frame)
 
         # Raccourcis clavier
         self.bind_shortcut('<Left>', self._step_back)
@@ -491,26 +549,31 @@ class TraceView(BaseView):
         self.bind_shortcut('E', self._prev_error)
         self.bind_shortcut('<Control-f>', self._open_trace_search)
 
-    def _build_analysis_tabs(self, parent) -> None:
+    def _prepare_analysis_tabs(self, parent):
+        tabs = ctk.CTkTabview(parent, fg_color=UI_COLORS['background'],
+                              segmented_button_fg_color=UI_COLORS['surface'],
+                              segmented_button_selected_color=UI_COLORS['selected'],
+                              segmented_button_selected_hover_color=UI_COLORS['selected'],
+                              segmented_button_unselected_color=UI_COLORS['control'],
+                              segmented_button_unselected_hover_color=UI_COLORS['hover'],
+                              text_color=UI_COLORS['text'],
+                              height=250)
+        tabs.pack(fill='both', expand=True)
+        for name in ('Capteurs & Tapis', 'Diagnostic', 'References', 'Erreur', 'Evenements'):
+            tabs.add(name)
+        self._state_table = StateTable(tabs.tab('Capteurs & Tapis'))
+        self._state_table.pack(fill='both', expand=True, padx=0, pady=0)
+        self._analysis_tabs = tabs
+
+    def _build_analysis_tabs(self, parent, *, build_panels=True) -> None:
         if hasattr(ctk, 'CTkTabview'):
-            tabs = ctk.CTkTabview(parent, fg_color=UI_COLORS['background'],
-                                  segmented_button_fg_color=UI_COLORS['surface'],
-                                  segmented_button_selected_color=UI_COLORS['selected'],
-                                  segmented_button_selected_hover_color=UI_COLORS['selected'],
-                                  segmented_button_unselected_color=UI_COLORS['control'],
-                                  segmented_button_unselected_hover_color=UI_COLORS['hover'],
-                                  text_color=UI_COLORS['text'],
-                                  height=250)
-            tabs.pack(fill='both', expand=True)
-            state_tab = tabs.add('Capteurs & Tapis')
-            diag_tab = tabs.add('Diagnostic')
-            ref_tab = tabs.add('References')
-            error_tab = tabs.add('Erreur')
-            events_tab = tabs.add('Evenements')
-            self._state_table = StateTable(state_tab)
-            self._state_table.pack(fill='both', expand=True, padx=0, pady=0)
+            if not hasattr(self, '_analysis_tabs'):
+                self._prepare_analysis_tabs(parent)
+            if not build_panels:
+                return
+            tabs = self._analysis_tabs
             self._diagnostic_panel = DiagnosticPanel(
-                diag_tab, self._diagnostics,
+                tabs.tab('Diagnostic'), self._diagnostics,
                 frames=self._frames,
                 on_incident_click=self._on_incident_click,
                 load_session=self._load_session,
@@ -518,17 +581,18 @@ class TraceView(BaseView):
                 on_measurement_click=self._on_trace_click,
                 on_measurement_sample=self._on_measurement_sample,
                 source_name=self._source_name,
+                omega_button=self._omega_toolbar_btn,
             )
             self._diagnostic_panel.pack(fill='both', expand=True, padx=0, pady=0)
             self._reference_panel = ReferencePanel(
-                ref_tab, self._references,
+                tabs.tab('References'), self._references,
                 navigation=self._navigation.get('references'),
                 on_reference_click=self._on_reference_click,
                 line_label=self._source_line_label if self._is_group() else None,
             )
             self._reference_panel.pack(fill='both', expand=True, padx=0, pady=0)
             self._error_panel = EventPanel(
-                error_tab, self._error_events,
+                tabs.tab('Erreur'), self._error_events,
                 navigation=self._navigation.get('errors'),
                 on_event_click=self._on_event_click,
                 title='ERREURS',
@@ -538,7 +602,7 @@ class TraceView(BaseView):
             )
             self._error_panel.pack(fill='both', expand=True, padx=0, pady=0)
             self._event_panel = EventPanel(
-                events_tab, self._events,
+                tabs.tab('Evenements'), self._events,
                 navigation=self._navigation.get('events'),
                 frames=self._frames,
                 on_event_click=self._on_event_click,
@@ -548,10 +612,8 @@ class TraceView(BaseView):
             )
             self._event_panel.pack(fill='both', expand=True, padx=0, pady=0)
             tabs.set('Diagnostic')
-            self._analysis_tabs = tabs
-            return
-
-        self._build_analysis_fallback_tabs(parent)
+        elif build_panels:
+            self._build_analysis_fallback_tabs(parent)
 
     def _build_analysis_fallback_tabs(self, parent) -> None:
         header = ctk.CTkFrame(parent, fg_color=UI_COLORS['surface'], height=32, corner_radius=0)
@@ -582,6 +644,7 @@ class TraceView(BaseView):
             on_measurement_click=self._on_trace_click,
             on_measurement_sample=self._on_measurement_sample,
             source_name=self._source_name,
+            omega_button=self._omega_toolbar_btn,
         )
         self._diagnostic_panel.pack(fill='both', expand=True)
         self._reference_panel = ReferencePanel(
@@ -670,6 +733,8 @@ class TraceView(BaseView):
         return f'Err -/{len(self._error_events)}'
 
     def _set_error_reference(self, line_num: Optional[int]) -> None:
+        if self._current_error_line == line_num:
+            return
         self._current_error_line = line_num
         if hasattr(self, '_lbl_error_pos'):
             self._lbl_error_pos.configure(text=self._error_pos_text())
@@ -678,20 +743,20 @@ class TraceView(BaseView):
         self._set_error_reference(None)
 
     # ── Navigation ────────────────────────────────────────────────────────────
-    def _go_to(self, idx: int) -> None:
+    def _go_to(self, idx: int, state=None) -> None:
         if not self._frames:
             return
         idx = max(0, min(idx, len(self._frames) - 1))
         self._idx = idx
         try:
-            st = self._frames[idx]
+            st = self._frames[idx] if state is None else state
         except OSError as exc:
             self._stop_playback()
             messagebox.showerror('Lecture trace', str(exc))
             return
 
-        # Canvas
-        self._machine_canvas.update_state(st)
+        self._shown_state = st
+        self._draw_playback_state(st)
 
         # Tableau capteurs + tapis
         self._state_table.update_state(st)
@@ -707,7 +772,15 @@ class TraceView(BaseView):
         # Slider
         self._slider_var.set(idx)
 
-        # Surlignage de la trace
+        now = time.monotonic()
+        if not self._playing or now - self._panels_sync_at >= PLAY_PANEL_INTERVAL:
+            self._sync_panels(st, now)
+        else:
+            self._panels_pending = True
+
+    def _sync_panels(self, st, now):
+        self._panels_sync_at = now
+        self._panels_pending = False
         start_line = st.line_num
         # Fin = dernière ligne raw du frame, ou start si vide
         if st.raw_lines:
@@ -720,6 +793,56 @@ class TraceView(BaseView):
         if hasattr(self, '_error_panel'):
             self._error_panel.highlight_for_line(start_line)
         self._diagnostic_panel.highlight_for_line(start_line)
+
+    def _draw_playback_state(self, state):
+        span_index = bisect.bisect_right(self._tracking_starts, self._idx) - 1
+        if span_index >= 0:
+            _, last, signature = self._tracking_spans[span_index]
+            if self._idx <= last:
+                self._machine_canvas.update_state(state, signature)
+                return
+        self._machine_canvas.update_state(state)
+
+    def _set_preview(self, target, refresh=True):
+        self._preview_target = target
+        self._tracking_spans = tuple((start, end, tuple(signature))
+                                     for start, end, signature in target['spans']) if target else ()
+        self._tracking_starts = tuple(span[0] for span in self._tracking_spans)
+        if hasattr(self, '_proof_bar'):
+            if target:
+                self._proof_label.configure(text=f"Preuve · {self._source_line_label(target['line'])}")
+                self._proof_bar.pack(fill='x', side='top', after=self._navigation_bar)
+            else:
+                self._proof_bar.pack_forget()
+            self._set_bottom_height(self._details_height)
+        if refresh and self._shown_state is not None:
+            self._draw_playback_state(self._shown_state)
+
+    def _clear_preview(self):
+        self._set_preview(None)
+
+    def _go_to_proof(self):
+        if self._preview_target:
+            self._stop_playback(refresh=False)
+            self._go_to(self._preview_target['anchor'])
+            line = self._preview_target['line']
+            self._trace_panel.highlight_lines(line, line)
+
+    def _rewind_for_report(self, line, seconds):
+        anchor = self._frame_for_file_line(line)
+        store = self._frames
+        segments = getattr(store, 'source_metadata', {}).get('segments', ())
+        if segments and isinstance(store, FrameStore):
+            lower = segments[store.segment_index_for_frame(anchor)]['first_frame']
+        else:
+            lower = 0
+        start = store[anchor].timestamp - seconds
+        destination = bisect.bisect_right(store, start, lower, anchor + 1,
+                                           key=lambda frame: frame.timestamp) - 1
+        self._stop_playback(refresh=False)
+        self._reset_error_reference()
+        self._set_preview(None, refresh=False)
+        self._go_to(max(lower, destination))
 
     def _frame_for_file_line(self, file_line: int) -> int:
         """Retourne l'index du frame qui contient la ligne fichier donnée."""
@@ -764,8 +887,14 @@ class TraceView(BaseView):
         self._go_to(idx)
 
     def _on_incident_click(self, incident: DiagnosticIncident) -> None:
-        """Callback clic sur un incident → navigation vers la première ligne utile."""
-        idx = self._frame_for_file_line(incident.first_line)
+        """Rejoint la dernière occurrence, avec son état complet pour une mesure."""
+        measurements = recent_proofs([sample for sample in incident.examples
+                                     if sample.get('display_frame_index') is not None])
+        if measurements:
+            axis = {'T4_LENGTH': 'length', 'T5_WIDTH': 'width', 'T5_HEIGHT': 'height'}.get(incident.code, 'length')
+            self._on_measurement_sample(measurements[0], axis)
+            return
+        idx = self._frame_for_file_line(latest_incident_line(incident))
         self._stop_playback()
         self._reset_error_reference()
         self._go_to(idx)
@@ -808,11 +937,30 @@ class TraceView(BaseView):
                                      [row[0] for row in self._frames[-1].raw_lines]) if self._frames else 0)
                     if not 1 <= line <= last_line:
                         raise RuntimeError('La ligne de cet exemple est indisponible.')
-                    if target.get('sample'):
+                    preview = target.get('box_navigation')
+                    if preview is not None:
+                        anchor, destination = preview['anchor'], preview['preview']
+                        if (not preview.get('store') or preview['store'] != getattr(self._frames, 'box_navigation_id', None)
+                                or not 0 <= destination <= anchor < len(self._frames)):
+                            raise RuntimeError('Ce repère ne correspond plus à la session. Régénérez le rapport.')
+                        if target.get('sample'):
+                            measurement_box_in_frame(self._frames[anchor], target['sample'])
+                        elif preview['line'] != line or self._frame_for_file_line(line) != anchor:
+                            raise RuntimeError('Cette preuve ne correspond plus à la trace. Régénérez le rapport.')
+                        self._stop_playback(refresh=False)
+                        self._reset_error_reference()
+                        self._set_preview(preview, refresh=False)
+                        self._go_to(destination)
+                    elif target.get('rewind_seconds'):
+                        self._rewind_for_report(line, target['rewind_seconds'])
+                    elif target.get('sample'):
+                        self._set_preview(None, refresh=False)
                         self._on_measurement_sample(target['sample'], target.get('axis', 'length'))
                     else:
+                        self._set_preview(None, refresh=False)
                         self._on_trace_click(line)
-                    self._trace_panel.highlight_lines(line, line)
+                    if preview is None:
+                        self._trace_panel.highlight_lines(line, line)
                     if target.get('source_line') and not self._details_visible:
                         self._toggle_details()
                     if hasattr(self, '_analysis_tabs'):
@@ -889,10 +1037,12 @@ class TraceView(BaseView):
         self._stop_playback(); self._reset_error_reference(); self._go_to(len(self._frames) - 1)
 
     def _step_fwd(self) -> None:
+        self._stop_playback(refresh=False)
         self._reset_error_reference()
         self._go_to(self._idx + 1)
 
     def _step_back(self) -> None:
+        self._stop_playback(refresh=False)
         self._reset_error_reference()
         self._go_to(self._idx - 1)
 
@@ -902,7 +1052,16 @@ class TraceView(BaseView):
     def _on_speed_change(self, val) -> None:
         speed = max(SPEED_MIN, min(SPEED_MAX, 2 ** float(val)))
         self._speed_value = speed
+        previous_delay = self._play_delay
         self._play_delay = max(10, int(PLAY_DELAY_DEFAULT / speed))
+        if self._playing and self._play_transition:
+            now = time.monotonic()
+            elapsed = min(1.0, max(0.0, (now - self._play_started) * 1000 / previous_delay))
+            self._play_started = now - elapsed * self._play_delay / 1000
+            if self._play_job:
+                self.after_cancel(self._play_job)
+            self._play_job = None
+            self._schedule_play_tick()
         if hasattr(self, '_lbl_speed'):
             self._lbl_speed.configure(text=f'x{speed:.2f}')
 
@@ -968,10 +1127,14 @@ class TraceView(BaseView):
             for box in end.boxes_on_T5
             if self._box_key(box) is not None
         }
+        if len(start_boxes) != len(start.boxes_on_T5) or len(end_boxes) != len(end.boxes_on_T5):
+            return False
         if set(start_boxes) != set(end_boxes):
             return False
         return all(
             start_boxes[key].t5_entry_aligned == end_boxes[key].t5_entry_aligned
+            and (not start_boxes[key].id_b or not end_boxes[key].id_b
+                 or start_boxes[key].id_b == end_boxes[key].id_b)
             for key in start_boxes
         )
 
@@ -980,71 +1143,48 @@ class TraceView(BaseView):
         start: MachineState,
         end: MachineState,
         ratio: float,
+        prepared=None,
     ) -> MachineState:
-        st = end.deep_copy()
-        t5_continuous = self._t5_transition_is_continuous(start, end)
-        for attr in ('pT3', 'pT5'):
-            setattr(st, attr, self._lerp_number(getattr(start, attr), getattr(end, attr), ratio))
+        st = copy.copy(start)
+        t5_continuous, t4_continuous, pairs = prepared if prepared is not None else self._prepare_interpolation(start, end)
+        st.pT3 = self._lerp_number(start.pT3, end.pT3, ratio)
         if t5_continuous:
+            st.pT5 = self._lerp_number(start.pT5, end.pT5, ratio)
             st.t5_visual_offset_mm = self._lerp_number(
                 start.t5_visual_offset_mm,
                 end.t5_visual_offset_mm,
                 ratio,
             )
-        else:
-            st.t5_visual_offset_mm = start.t5_visual_offset_mm
-            st.t5_x_butee = start.t5_x_butee
-            st.t5_active_id_alpha = start.t5_active_id_alpha
-            st.boxes_on_T5 = [copy.copy(box) for box in start.boxes_on_T5]
-            st.t5_ghost_boxes = [copy.copy(box) for box in start.t5_ghost_boxes]
-        if self._same_box(start.box_on_T4, end.box_on_T4):
+        if t4_continuous:
             st.pT4 = self._lerp_number(start.pT4, end.pT4, ratio)
             st.LgBtT4 = self._lerp_number(start.LgBtT4, end.LgBtT4, ratio)
         if t5_continuous:
-            for previous, ghost in zip(start.t5_ghost_boxes, st.t5_ghost_boxes):
-                ghost.t5_ghost_x_mm = previous.t5_ghost_x_mm + (
-                    ghost.t5_ghost_x_mm - previous.t5_ghost_x_mm
-                ) * ratio
-            previous_t5 = {
-                self._box_key(box): box
-                for box in start.boxes_on_T5
-                if self._box_key(box) is not None
-            }
-            for box in st.boxes_on_T5:
-                prev_box = previous_t5.get(self._box_key(box))
-                if prev_box is None:
-                    continue
-                box.x_pos = self._lerp_number(prev_box.x_pos, box.x_pos, ratio)
-                box.t5_visual_x_pos = self._lerp_number(
-                    prev_box.t5_visual_x_pos,
-                    box.t5_visual_x_pos,
-                    ratio,
-                )
+            st.t5_ghost_boxes = [previous if previous.t5_ghost_x_mm == following.t5_ghost_x_mm else
+                                 self._interpolate_ghost(previous, following, ratio)
+                                 for previous, following in zip(start.t5_ghost_boxes, end.t5_ghost_boxes)]
+            st.boxes_on_T5 = []
+            for before, after in pairs:
+                x_pos = self._lerp_number(before.x_pos, after.x_pos, ratio)
+                visual_x = self._lerp_number(before.t5_visual_x_pos, after.t5_visual_x_pos, ratio)
+                box = before
+                if (x_pos, visual_x) != (before.x_pos, before.t5_visual_x_pos):
+                    box = copy.copy(before)
+                    box.x_pos, box.t5_visual_x_pos = x_pos, visual_x
+                st.boxes_on_T5.append(box)
         return st
 
-    def _interp_step_count(self) -> int:
-        return max(1, min(PLAY_INTERP_MAX_STEPS, self._play_delay // 50))
+    def _interpolate_ghost(self, before, after, ratio):
+        ghost = copy.copy(before)
+        ghost.t5_ghost_x_mm = self._lerp_number(before.t5_ghost_x_mm, after.t5_ghost_x_mm, ratio)
+        return ghost
 
-    def _animate_to_frame(self, next_idx: int, step: int, steps: int, delay: int) -> None:
-        if not self._playing:
-            return
-        if step <= steps:
-            ratio = step / (steps + 1)
-            try:
-                state = self._interpolated_state(self._frames[self._idx], self._frames[next_idx], ratio)
-            except OSError as exc:
-                self._stop_playback()
-                messagebox.showerror('Lecture trace', str(exc))
-                return
-            self._machine_canvas.update_state(state)
-            self._play_job = self.after(
-                delay,
-                lambda: self._animate_to_frame(next_idx, step + 1, steps, delay),
-            )
-            return
-        self._reset_error_reference()
-        self._go_to(next_idx)
-        self._play_job = self.after(delay, self._schedule_next)
+    def _prepare_interpolation(self, start, end):
+        continuous = self._t5_transition_is_continuous(start, end)
+        pairs = ()
+        if continuous:
+            following = {self._box_key(box): box for box in end.boxes_on_T5}
+            pairs = tuple((box, following[self._box_key(box)]) for box in start.boxes_on_T5)
+        return continuous, self._same_box(start.box_on_T4, end.box_on_T4), pairs
 
     def _toggle_play(self) -> None:
         if self._playing:
@@ -1053,31 +1193,67 @@ class TraceView(BaseView):
             self._start_playback()
 
     def _start_playback(self) -> None:
+        if not self._frames or self._idx >= len(self._frames) - 1:
+            return
         self._playing = True
         self._btn_play.configure(text='⏸')
-        self._schedule_next()
+        self._play_started = time.monotonic()
+        self._prepare_next_transition()
+        self._schedule_play_tick()
 
-    def _stop_playback(self) -> None:
+    def _stop_playback(self, refresh=True) -> None:
+        was_playing = self._playing
         self._playing = False
-        self._btn_play.configure(text='▶')
         if self._play_job:
             self.after_cancel(self._play_job)
             self._play_job = None
+        self._play_transition = None
+        if was_playing:
+            self._btn_play.configure(text='▶')
+            if refresh and self._shown_state is not None:
+                self._draw_playback_state(self._shown_state)
+                if self._panels_pending:
+                    self._sync_panels(self._shown_state, time.monotonic())
 
-    def _schedule_next(self) -> None:
-        if not self._playing:
-            return
+    def _prepare_next_transition(self):
         if self._idx >= len(self._frames) - 1:
-            self._stop_playback(); return
-        if isinstance(self._frames, FrameStore) and (
-                self._frames.segment_index_for_frame(self._idx) !=
-                self._frames.segment_index_for_frame(self._idx + 1)):
-            self._go_to(self._idx + 1)
-            self._play_job = self.after(self._play_delay, self._schedule_next)
+            self._stop_playback()
             return
-        steps = self._interp_step_count()
-        delay = max(10, self._play_delay // (steps + 1))
-        self._animate_to_frame(self._idx + 1, 1, steps, delay)
+        try:
+            start = self._shown_state if self._shown_state is not None else self._frames[self._idx]
+            end = self._frames[self._idx + 1]
+        except OSError as exc:
+            self._stop_playback()
+            messagebox.showerror('Lecture trace', str(exc))
+            return
+        changes_source = isinstance(self._frames, FrameStore) and (
+            self._frames.segment_index_for_frame(self._idx) != self._frames.segment_index_for_frame(self._idx + 1))
+        prepared = None if changes_source or playback_discontinuity(start, end) else self._prepare_interpolation(start, end)
+        self._play_transition = (start, end, prepared)
+
+    def _schedule_play_tick(self):
+        if self._playing and self._play_transition:
+            remaining = self._play_started + self._play_delay / 1000 - time.monotonic()
+            interval = min(remaining, PLAY_INTERP_INTERVAL) if self._play_transition[2] is not None else remaining
+            self._play_job = self.after(max(1, math.ceil(interval * 1000)), self._play_tick)
+
+    def _play_tick(self):
+        self._play_job = None
+        if not self._playing or not self._play_transition:
+            return
+        start, end, prepared = self._play_transition
+        now = time.monotonic()
+        duration = self._play_delay / 1000
+        deadline = self._play_started + duration
+        if now >= deadline:
+            self._reset_error_reference()
+            self._go_to(self._idx + 1, state=end)
+            self._play_started = deadline if now - deadline < duration else now
+            self._prepare_next_transition()
+        elif prepared is not None:
+            self._draw_playback_state(self._interpolated_state(start, end, (now - self._play_started) / duration,
+                                                              prepared))
+        self._schedule_play_tick()
 
     # ── Fermeture ─────────────────────────────────────────────────────────────
     def _close(self) -> None:

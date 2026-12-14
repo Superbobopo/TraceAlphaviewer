@@ -2,7 +2,7 @@ from __future__ import annotations
 from itertools import permutations
 
 DIMENSION_AXES = ('width', 'height', 'length')
-DIMENSION_TOLERANCES_MM = {'length': 3, 'width': 3, 'height': 2}
+DIMENSION_TOLERANCES_MM = {'length': 3, 'width': 3, 'height': 3}
 
 DIMENSION_TOLERANCE_MM = 3
 
@@ -32,11 +32,11 @@ def dimension_tolerance(axis: str | int) -> int:
 
 MEASUREMENT_STYLES = {
     '': ('#4FC3F7', 'Mesure non evaluee'),
-    'ok': ('#2ECC71', 'Conforme (H ±2, L/l ±3)'),
+    'ok': ('#2ECC71', 'Conforme (±3 mm)'),
     'orientation': ('#F5B041', 'Orientation a verifier'),
     'length': ('#A78BFA', 'Longueur T4/C6 hors tol.'),
     'width': ('#14B8A6', 'Largeur T5/C9 hors tol.'),
-    'height': ('#FDE047', 'Hauteur LzB >2 mm'),
+    'height': ('#FDE047', 'Hauteur LzB >3 mm'),
     'multiple': ('#E74C3C', 'Plusieurs dim. hors tol.'),
     'c9_error': ('#FF2DAA', 'Largeur invalide / C9'),
 }

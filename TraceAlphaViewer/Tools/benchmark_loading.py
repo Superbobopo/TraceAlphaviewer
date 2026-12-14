@@ -170,6 +170,11 @@ def measure_ui(path, timeout, show, exercise_window, screenshot=None, check_navi
             timings['preparation_vue'] = preparation['affichage']
             timings['texte_brut'] = preparation.get('texte_brut', 0.)
             timings['preparation_complete'] = preparation['total']
+        if 'prechargement_trace' in preparation:
+            timings['prechargement_trace'] = preparation['prechargement_trace']
+        for part in ('panneaux', 'player'):
+            if part in preparation:
+                timings[f'preparation_{part}'] = preparation[part]
         timings['total'] = total
         ordered = sorted(gaps)
         latency = {'p95_ms': ordered[int((len(ordered) - 1) * 0.95)] * 1000,
@@ -408,6 +413,10 @@ def verify_storage(path, frames, events, diagnostics, analyses):
             raise AssertionError('Observations du bilan differentes')
         from Models.folder_catalog import read_source_identity
         source_metadata['identity'] = read_source_identity(path)
+        if 'filepath' in frames.source_metadata:
+            source = Path(path).resolve()
+            stat = source.stat()
+            source_metadata.update(filepath=str(source), source_stat=(stat.st_size, stat.st_mtime_ns))
         direct.source_metadata = source_metadata
         if source_metadata != frames.source_metadata:
             raise AssertionError('Metadonnees de source differentes')

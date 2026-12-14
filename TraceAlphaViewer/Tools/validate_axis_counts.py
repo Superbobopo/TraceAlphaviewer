@@ -54,7 +54,7 @@ class AxisCountsTests(unittest.TestCase):
 
     def test_limits_three_axes_and_exclusions(self):
         frames = samples(5, 0)
-        changes = [(3, 3, 2), (4, 4, 3), (-4, 0, 0), (0, -4, 0), (0, 0, -3)]
+        changes = [(3, 3, 3), (4, 4, 4), (-4, 0, 0), (0, -4, 0), (0, 0, -4)]
         for frame, (length, width, height) in zip(frames, changes):
             box = frame.boxes_on_T5[0]
             box.measured_t4_length_mm += length

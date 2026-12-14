@@ -11,7 +11,8 @@ import weakref
 MIB = 1024 ** 2
 GIB = 1024 ** 3
 # Profils qualifies localement ; ne pas les elargir sans mesures completes.
-QUALIFIED_FILE_MIN_BYTES = 64 * MIB
+FILE_OVERLAP_MIN_BYTES = 16 * MIB
+QUALIFIED_FILE_MIN_BYTES = FILE_OVERLAP_MIN_BYTES
 QUALIFIED_FOLDER_WORKERS = 4
 
 
@@ -66,6 +67,11 @@ def worker_estimate(size):
     return max(512 * MIB, size * 12 + 256 * MIB)
 
 
+def _file_overlap(resources, budget, size):
+    return (QUALIFIED_FILE_MIN_BYTES is not None and resources.reliable and resources.cpus >= 2
+            and size >= FILE_OVERLAP_MIN_BYTES and budget >= worker_estimate(size))
+
+
 def execution_policy(resources, budget, mode='file', size=0, candidate=False):
     maximum = cpu_limit(resources)
     if mode not in ('file', 'folder_group'):
@@ -77,7 +83,7 @@ def execution_policy(resources, budget, mode='file', size=0, candidate=False):
             maximum = min(maximum, QUALIFIED_FOLDER_WORKERS)
     maximum = min(maximum, 1 + max(0, budget) // worker_estimate(size))
     if not candidate and mode == 'file' and maximum < 4:
-        maximum = 1
+        maximum = 2 if _file_overlap(resources, budget, size) else 1
     if not candidate and mode == 'folder_group' and maximum == 3:
         maximum = 2
     return dict(version=1, budget_bytes=max(0, budget), max_workers=maximum,
@@ -157,11 +163,14 @@ class ResourceGovernor:
     def _reserve(self, request, occupied):
         with self._lock:
             remaining = max(0, self.budget - sum(row[0] for row in self._leases.values()) - sum(self._caches.values()))
-            policy = execution_policy(self.resources, remaining, request.get('mode', ''), source_bytes(request))
-            policy['max_workers'] = min(policy['max_workers'], max(1, cpu_limit(self.resources) - occupied))
-            if request.get('mode') == 'file' and policy['max_workers'] < 4:
-                policy['max_workers'] = 1
-            if request.get('mode') == 'folder_group':
+            mode, size = request.get('mode', ''), source_bytes(request)
+            policy = execution_policy(self.resources, remaining, mode, size)
+            overlap = mode == 'file' and _file_overlap(self.resources, remaining, size)
+            capacity = max(2 if overlap else 1, cpu_limit(self.resources))
+            policy['max_workers'] = min(policy['max_workers'], max(1, capacity - occupied))
+            if mode == 'file' and policy['max_workers'] < 4:
+                policy['max_workers'] = 2 if overlap and policy['max_workers'] >= 2 else 1
+            if mode == 'folder_group':
                 count = len(request.get('group', {}).get('sources', []))
                 policy['max_workers'] = min(policy['max_workers'], max(1, count))
                 if policy['max_workers'] == 3:

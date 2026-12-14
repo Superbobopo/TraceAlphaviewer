@@ -63,6 +63,8 @@ class ReportSeriesTests(unittest.TestCase):
         second = DiagnosticIncident(severity='error',title='T4',code='INIT-C6',belt='T4',
             first_line=6200,last_line=6201,count=2,event_lines=[6200,6201])
         diagnostics += [incident,second]
+        frames += series_frames[-10:] + [MachineState(line_num=line, timestamp=0,
+            raw_lines=[(line, 'INIT-C6 PREUVE FICTIVE')]) for line in (6200, 6201)]
         output=ROOT/'build'/'report-series-validation'
         output.mkdir(parents=True,exist_ok=True)
         report=write_diagnostic_report(diagnostics,output,frames,source_name='DONNEES FICTIVES')
@@ -77,17 +79,17 @@ class ReportSeriesTests(unittest.TestCase):
                 for url in (bridge.register(report),fallback.as_uri()):
                     page.goto(url)
                     self.assertEqual(page.locator('[data-priority]').count(),3)
-                    self.assertIn('8 / 100',page.locator('.unknown-counter').inner_text())
+                    self.assertIn('8 sur 100',page.locator('.unknown-counter').get_attribute('aria-label'))
                     self.assertIn('8,0 %',page.locator('.unknown-counter').inner_text())
                     self.assertEqual(page.locator('.unknown-alert,#unknown-details,[data-unknown]').count(),0)
                     self.assertEqual(page.locator('.unknown-counter').get_attribute('role'),'group')
                     self.assertTrue(page.locator('.unknown-counter').evaluate("node=>node.classList.contains('is-warning')"))
+                    page.locator('[data-diagnostic-select^="INIT-C6:"]').click()
                     group=page.locator('details[data-group]').filter(has=page.locator('.incident-series')).filter(has_text='6188 demandes').first
-                    group.evaluate('(node)=>node.open=true')
                     series=group.locator('.incident-series')
                     self.assertEqual(series.count(),2)
                     self.assertEqual(group.locator('.incident-series .sample').count(),10)
-                    self.assertEqual(series.nth(1).locator('.sample').count(),1)
+                    self.assertEqual(series.nth(1).locator('.sample').count(),8)
                     self.assertIn('10 exemples présentés',group.inner_text())
                     if url.startswith('http:'):
                         series.first.evaluate('(node)=>node.open=true')
@@ -139,7 +141,7 @@ class ReportSeriesTests(unittest.TestCase):
                     self.assertIn('is-'+tone,counter.get_attribute('class'))
                     self.assertEqual(counter.evaluate('node=>node.tagName'),'DIV')
                     self.assertIsNone(counter.get_attribute('tabindex'))
-                    self.assertLessEqual(round(counter.bounding_box()['height']),32)
+                    self.assertLessEqual(round(page.locator('.box-counters').bounding_box()['height']),140)
                     self.assertEqual(page.locator('.unknown-alert,#unknown-details,[data-unknown]').count(),0)
                     self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'))
                     if not total:self.assertIn('Indisponible',counter.inner_text())
@@ -155,8 +157,7 @@ class ReportSeriesTests(unittest.TestCase):
                 self.assertEqual(len(group['examples']), min(10, count))
                 self.assertEqual(group['series'][0]['evidence_count'], count)
                 self.assertEqual(len(incident.event_lines), count)
-                expected = (list(range(1, count + 1)) if count <= 10
-                            else [1 + round(i * (count - 1) / 9) for i in range(10)])
+                expected = list(range(count, max(0, count - 10), -1))
                 self.assertEqual([s['line'] for s in group['examples']], expected)
         frames, incident = repeated_frames(20)
         second = DiagnosticIncident(severity='error', title='T4', code='INIT-C6', belt='T4',
@@ -164,7 +165,7 @@ class ReportSeriesTests(unittest.TestCase):
         incident.last_line=10; incident.count=10; incident.event_lines=list(range(1,11))
         group = build_report_payload([second, incident], frames)['groups'][0]
         self.assertEqual(len(group['series']), 2)
-        self.assertEqual([s['first_line'] for s in group['series']], [1,15])
+        self.assertEqual([s['first_line'] for s in group['series']], [15,1])
         self.assertEqual(group['occurrence_count'], 16)
         self.assertEqual(len(group['examples']),10)
 
@@ -200,7 +201,11 @@ class ReportSeriesTests(unittest.TestCase):
                 pickle.dump(analyze_measurements(frames),output)
             with FrameStore(directory) as stored:
                 actual = build_report_payload([incident],stored);actual.pop('generated_at')
-                self.assertEqual(expected,actual)
+                old_expected = dict(expected, good_boxes=None, robot_pick_breakdown=None,
+                                    camera=dict(expected['camera'], good_boxes=None, robot_pick_breakdown=None))
+                old_expected.pop('robot_pick_examples', None)
+                old_expected['camera'].pop('robot_pick_evidence', None)
+                self.assertEqual(old_expected, actual)
             with (directory/'camera_report.pkl').open('wb') as output:
                 pickle.dump(camera_report_stats(frames),output)
             class IndexedOnly(FrameStore):

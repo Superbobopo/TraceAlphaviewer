@@ -11,7 +11,7 @@ import sysconfig
 
 MODULES = (
     'Parser.trace_parser', 'Parser.trace_source',
-    'Models.state', 'Models.frame_store', 'Models.health_radar',
+    'Models.state', 'Models.frame_store', 'Models.box_navigation', 'Models.health_radar',
     'Models.reference_index', 'Models.measurement_analysis', 'Models.segment_collector',
     'Models.identification_analysis', 'Models.trace_calendar', 'Models.robot_drain',
     'Models.c2_analysis', 'Models.c5_analysis', 'Models.trace_observations',

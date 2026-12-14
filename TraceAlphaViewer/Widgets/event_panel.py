@@ -19,7 +19,7 @@ from Models.frame_store import FrameStore
 from Models.loading_client import LoadingSession
 from Widgets.text_renderer import TextRenderer
 from Widgets.pagination import Pagination
-from Models.list_navigation import LineIndex, PAGE_SIZE
+from Models.list_navigation import LineIndex, RecentLineItems, PAGE_SIZE
 
 
 _SEVERITY_TAGS = {
@@ -289,8 +289,9 @@ class EventPanel(ctk.CTkFrame):
         return self._renderer.loading or self._filter_task is not None
 
     def _display_events(self, events, navigation=None):
-        self._visible_events = events
-        self._page_navigation = navigation if navigation is not None else LineIndex(events)
+        index = navigation if navigation is not None else LineIndex(events)
+        self._visible_events = RecentLineItems(events, index)
+        self._page_navigation = self._visible_events
         self._set_page(self._page)
 
     def _set_page(self, page, restore=False):

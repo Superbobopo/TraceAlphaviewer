@@ -1,5 +1,6 @@
 """Impact relatif observe ; les gravites des diagnostics restent independantes."""
 import re
+from functools import lru_cache
 from math import isfinite
 
 
@@ -35,6 +36,28 @@ _TRANSFER = re.compile(r'transfert T3->T4 termin|le transfert \(EA->T3\) est ter
                        r'T2:.*transfert.*termin|la boite est rendu.*\(physiquement\) sur T5', re.I)
 _MEASURE = re.compile(r'MAJ \(APRES-MESURE-LARG\).*?nvlle lxH:(-?\d+)x(-?\d+)\s*\[x(-?\d+)\]', re.I)
 _MOTOR = re.compile(r'Comm\.\s*OK sur StepMotors|SendCde:.*?-->\s*(?:Ok\b|\d+\b)', re.I)
+_LINE_ID = re.compile(r'\b(IdA|Id|idB|Nboite)\s*[:=]\s*(\d+)', re.I)
+
+
+def _line_facts(text):
+    lower = text.lower()
+    transfer = 'transfert' in lower or 'physiquement' in text
+    counts = []
+    if 'Hist_LectCB' in text and ('CB1:' in text or 'CB2:' in text):
+        counts.append('camera')
+    if transfer and _TRANSFER.search(text) and 'erreur' not in lower:
+        counts.append('transfers')
+    if 'MAJ (APRES-MESURE-LARG)' in text:
+        match = _MEASURE.search(text)
+        if match and all(int(value) > 0 for value in match.groups()):
+            counts.append('measurements')
+    if 'UDP trame recu du robot' in text or 'UDP trame reçu du robot' in text:
+        counts.append('robot')
+    if ('SendCde:' in text or 'StepMotors' in text) and _MOTOR.search(text):
+        counts.append('motors')
+    if 'Temps depuis RESET carte ALPHA' in text:
+        counts.append('alpha')
+    return transfer, counts
 
 
 class HealthObservationCollector:
@@ -48,20 +71,26 @@ class HealthObservationCollector:
         self._unattributed = set()
         self._stage_signature = None
         self._stage_projection = {}
+        self._line_facts = lru_cache(maxsize=2048)(_line_facts)
 
-    def observe_frame(self, frame, references, seen_lines=()):
+    def observe_frame(self, frame, references, seen_lines=(), *, count_lines=False):
         previous = self._previous_time
         if previous is not None and (frame.timestamp < previous or frame.timestamp - previous > 120):
             self._context += 1
         self._previous_time = frame.timestamp
-        for line, text, *_ in frame.raw_lines:
-            if line in seen_lines or line in self._line_cycles:
+        alerts = {event.line_num for event in frame.events
+                  if event.severity in ('error', 'warning')} if frame.events else ()
+        for row in frame.raw_lines:
+            line, text = row[0], row[1]
+            if not count_lines and (line in seen_lines or line in self._line_cycles):
                 continue
             if 'version logiciel VBalpha:' in text:
                 self._context += 1
-            transfer = 'transfert' in text.lower() or 'physiquement' in text
-            events = [event for event in frame.events if event.line_num == line and event.severity in {'error', 'warning'}]
-            if not transfer and not events and 'Création de la boite' not in text and 'Creation de la boite' not in text:
+            transfer, counts = self._line_facts(text)
+            if count_lines:
+                for key in counts:
+                    self.counts[key] += 1
+            if not transfer and line not in alerts and 'Création de la boite' not in text and 'Creation de la boite' not in text:
                 continue
             signature = (self._context, references.current_stage_keys)
             if signature != self._stage_signature:
@@ -74,7 +103,7 @@ class HealthObservationCollector:
                 self._stage_projection = {stage: frozenset(keys) for stage, keys in stages.items()}
                 self._stage_signature = signature
             stages = self._stage_projection
-            identity = re.search(r'\b(IdA|Id|idB|Nboite)\s*[:=]\s*(\d+)', text, re.I)
+            identity = _LINE_ID.search(text)
             if identity:
                 attribute = 'id_b' if identity[1].lower() in {'idb', 'nboite'} else 'id_alpha'
                 stages = {stage: frozenset(cycle for cycle in keys
@@ -98,21 +127,8 @@ class HealthObservationCollector:
                     self._unattributed.add(line)
 
     def consume(self, text):
-        if 'Hist_LectCB' in text and ('CB1:' in text or 'CB2:' in text):
-            self.counts['camera'] += 1
-        if ('transfert' in text.lower() or 'physiquement' in text) and _TRANSFER.search(text):
-            if 'erreur' not in text.lower():
-                self.counts['transfers'] += 1
-        if 'MAJ (APRES-MESURE-LARG)' in text:
-            match = _MEASURE.search(text)
-            if match and all(int(value) > 0 for value in match.groups()):
-                self.counts['measurements'] += 1
-        if 'UDP trame recu du robot' in text or 'UDP trame reçu du robot' in text:
-            self.counts['robot'] += 1
-        if ('SendCde:' in text or 'StepMotors' in text) and _MOTOR.search(text):
-            self.counts['motors'] += 1
-        if 'Temps depuis RESET carte ALPHA' in text:
-            self.counts['alpha'] += 1
+        for key in self._line_facts(text)[1]:
+            self.counts[key] += 1
 
     def finish(self, diagnostics=(), line_states=(), origin=None, robot_analysis=None):
         affected, unresolved = set(), set()
@@ -228,6 +244,7 @@ def build_health_radar(observations, groups, *, camera=None, measurements=None):
         return None
     camera, measurements = camera or {}, measurements or {}
     unknown = camera.get('unknown', {})
+    good = camera.get('good_boxes') or {}
     robot = observations.get('robot') or next((group.get('metrics', {}) for group in groups if group['code'] == 'DemVidageComplet'), {})
     duration = observations.get('duration_seconds')
     hours = duration / 3600 if isinstance(duration, (int, float)) and duration > 0 else None
@@ -293,5 +310,14 @@ def build_health_radar(observations, groups, *, camera=None, measurements=None):
                                  'severity': group.get('field_severity', group.get('severity'))}
                                 for group in related],
                      'explanation': 'Impact relatif sur l’activité observée. La gravité des diagnostics associés reste indépendante.'})
+    good_count, passages = good.get('count'), good.get('total')
+    if (good.get('version') in (1, 2, 3) and type(good_count) is int and type(passages) is int
+            and passages > 0 and 0 <= good_count <= passages):
+        proportion = good_count / passages
+        axes.append({'id': 'good_picks', 'label': 'Bonnes prises',
+                     'value': proportion, 'rate': proportion, 'color': impact_color(proportion),
+                     'metric_kind': 'success', 'numerator': good_count, 'denominator': passages,
+                     'unit': 'bonnes prises', 'population': 'passages analysés', 'coverage': 'observed',
+                     'limits': [], 'groups': []})
     return {'version': 2, 'title': 'Bilan de l’Alpha', 'axes': axes,
             'segments': observations.get('segments', 1)}

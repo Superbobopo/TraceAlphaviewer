@@ -54,6 +54,21 @@ class HealthRadarTests(unittest.TestCase):
         self.assertTrue(all(axis['value'] is None for axis in build_health_radar(empty, [])['axes']))
         self.assertNotIn('health_radar', build_report_payload([], frames_for([])))
 
+    def test_good_picks_uses_the_success_population(self):
+        observed = fixture().health_observations
+        old = build_health_radar(observed, [])['axes']
+        for count in (0, 1226, 2078):
+            axes = build_health_radar(observed, [], camera={
+                'good_boxes': {'version': 2, 'count': count, 'total': 2078}})['axes']
+            self.assertEqual(axes[:-1], old)
+            axis = axes[-1]
+            self.assertEqual((axis['id'], axis['numerator'], axis['denominator']), ('good_picks', count, 2078))
+            self.assertEqual(axis['value'], count / 2078)
+            self.assertEqual(axis['color'], impact_color(count / 2078))
+        axes = build_health_radar(observed, [], camera={
+            'good_boxes': {'version': 2, 'count': 2079, 'total': 2078}})['axes']
+        self.assertEqual(axes, old)
+
     def test_proportions_are_continuous_and_independent_of_severity(self):
         observed = fixture().health_observations
         colors = []
@@ -236,8 +251,8 @@ class HealthRadarTests(unittest.TestCase):
         import pypdfium2 as pdfium
         frames = fixture()
         incident = DiagnosticIncident('error','T5 en défaut fictif','T5','T5_DRIVE_SUSPECTED',
-            first_line=2,last_line=3,count=1,summary='Transfert et mesures impossibles',
-            metrics={'t5_drive_metrics_version':1,'cycle_count':1,'cycle':{}})
+            first_line=2,last_line=3,count=5,summary='Transfert et mesures impossibles',
+            metrics={'t5_drive_metrics_version':2,'max_2h_active_count':5,'cycle_count':5,'cycle':{}})
         payload = build_report_payload([incident], frames)
         expected = {a['id']:a['color'] for a in payload['health_radar']['axes']}
         partial = build_report_payload([incident], fixture(False))
@@ -267,7 +282,8 @@ class HealthRadarTests(unittest.TestCase):
                     self.assertEqual(page.locator('.health-overview').count(),0)
                     self.assertNotIn('has-health',page.locator('.priorities').get_attribute('class'))
                     continue
-                self.assertEqual(page.locator('.priorities .health-label').count(),6)
+                radar = (empty if path.stem=='empty' else partial if path.stem=='partial' else payload)['health_radar']
+                self.assertEqual(page.locator('.priorities .health-label').count(),len(radar['axes']))
                 self.assertEqual(page.locator('.health-detail').count(),0)
                 if index<2:
                     for axis,color in expected.items():
@@ -300,8 +316,8 @@ class HealthRadarTests(unittest.TestCase):
                         transfers=dict(affected=1,total=100),
                         robot=dict(box_metrics_version=1,rejected_boxes_count=25,robot_picked_boxes_count=1920))
         frames=fixture()
-        incident=DiagnosticIncident('error','Incident critique fictif','T5','T5_DRIVE_SUSPECTED',first_line=2,count=1,
-                                    metrics=dict(t5_drive_metrics_version=1,cycle_count=1,cycle={}))
+        incident=DiagnosticIncident('error','Incident critique fictif','T5','T5_DRIVE_SUSPECTED',first_line=2,count=5,
+                                    metrics=dict(t5_drive_metrics_version=2,max_2h_active_count=5,cycle_count=5,cycle={}))
         payload=build_report_payload([incident],frames)
         before=[(row['code'],row['field_severity'],row['field_priority']) for row in payload['priority']]
         payload['unknown']=dict(count=33,total=1996)
@@ -324,7 +340,7 @@ class HealthRadarTests(unittest.TestCase):
                     self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'))
                     badge=page.locator('.unknown-counter')
                     self.assertIn('33 / 1\u202f996',badge.inner_text())
-                    self.assertLessEqual(badge.bounding_box()['height'],32)
+                    self.assertLessEqual(page.locator('.box-counters').bounding_box()['height'],140)
                     self.assertTrue(badge.evaluate("e=>e.scrollWidth<=e.clientWidth"))
                     cards=page.locator('.priority-grid > *')
                     columns=min(card_count+1,4 if width>=1100 else 2 if width>=700 else 1)

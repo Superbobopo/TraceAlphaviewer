@@ -342,8 +342,8 @@ def captures(viewer_only=False, loading_only=False, home_loading_only=False):
             page.goto(report.as_uri())
             page.locator('.priority-grid').screenshot(path=str(assets/'priorites.png'))
             page.locator('.priority-heading').screenshot(path=str(assets/'compteur-unknown.png'))
+            page.locator('[data-diagnostic-select^="INIT-C6:"]').click()
             series = page.locator('details[data-group^="INIT-C6:"]')
-            series.evaluate('(node)=>node.open=true')
             series.locator('.incident-series').first.screenshot(path=str(assets/'serie-rapport.png'))
             page.goto(example.as_uri())
             page.locator('.axis-grid').screenshot(path=str(assets/'decalages.png'))
@@ -376,6 +376,7 @@ def captures(viewer_only=False, loading_only=False, home_loading_only=False):
             preview = playwright.chromium.launch(channel='msedge', headless=True)
             page = preview.new_page(viewport={'width':1440, 'height':1080})
             page.goto(reference_report.as_uri())
+            page.locator('[data-diagnostic-select^="REFERENCE_ABSENT:"]').click()
             page.locator('details[data-group^="REFERENCE_ABSENT:"]').screenshot(path=str(assets/'references-absentes.png'))
             preview.close()
         with Image.open(assets/'references-absentes.png') as picture:
@@ -446,6 +447,7 @@ def robot_capture():
             browser = playwright.chromium.launch(channel='msedge', headless=True)
             page = browser.new_page(viewport={'width':1200, 'height':900})
             page.goto(report.as_uri())
+            page.locator('[data-diagnostic-select^="DemVidageComplet:"]').click()
             alert = page.locator('details[data-group^="DemVidageComplet:"]')
             alert.screenshot(path=str(assets / 'vidage-robot.png'))
             page.set_viewport_size({'width':1000, 'height':900})
@@ -544,6 +546,7 @@ def signal_capture(sensor):
             browser = playwright.chromium.launch(channel='msedge', headless=True)
             page = browser.new_page(viewport={'width':1200, 'height':900})
             page.goto(report.as_uri())
+            page.locator(f'[data-diagnostic-select^="{sensor}_SIGNAL_ANOMALY:"]').click()
             page.locator(f'details[data-group^="{sensor}_SIGNAL_ANOMALY:"] > summary').screenshot(
                 path=str(assets / f'{filename}.png'))
             browser.close()
@@ -571,6 +574,7 @@ def observation_captures():
             page.goto(report.as_uri())
             for code,name in (('MOTOR_COMM','communication-moteurs'),('DP_MISSING','peremption-absente'),('CAMERA_CODE_MODE','mode-lecture')):
                 path=assets/f'{name}.png'
+                page.locator(f'[data-diagnostic-select^="{code}:"]').click()
                 page.locator(f'details[data-group^="{code}:"] > summary').screenshot(path=str(path))
                 width,height=struct.unpack('>II',path.read_bytes()[16:24])
                 metadata[name]={'width':width,'height':height}

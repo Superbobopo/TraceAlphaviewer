@@ -144,7 +144,7 @@ class C3Tests(unittest.TestCase):
             panel = DiagnosticPanel(root, build_diagnostics(frames, []), frames, on_incident_click=received.append)
             panel._show_details(incident)
             self.assertIn(incident.summary, panel._details.get('1.0', 'end'))
-            line = incident.examples[0]['sources']['fin_contexte']
+            line = next(sample['sources']['fin_contexte'] for sample in incident.examples if 'fin_contexte' in sample['sources'])
             script = panel._details.tk.call(panel._details._w, 'tag', 'bind', f'c3-source-{line}', '<Button-1>')
             command = re.search(r'\[([^\s]+)', script)[1]
             panel._details.tk.call(command, *(['0'] * len(panel._details._subst_format)))
@@ -174,9 +174,9 @@ class C3Tests(unittest.TestCase):
                 for url in (bridge.register(report), fallback.as_uri()):
                     page.goto(url)
                     for sensor in ('C2', 'C3'):
-                        self.assertEqual(page.locator(f'details[data-group^="{sensor}_SIGNAL_ANOMALY:"]').count(), 1)
+                        self.assertEqual(page.locator(f'[data-diagnostic-select^="{sensor}_SIGNAL_ANOMALY:"]').count(), 1)
                     detail = page.locator('details[data-group^="C3_SIGNAL_ANOMALY:"]')
-                    detail.locator('> summary').click()
+                    page.locator('[data-diagnostic-select^="C3_SIGNAL_ANOMALY:"]').click()
                     detail.locator('.incident-series').evaluate('(node)=>node.open=true')
                     self.assertIn('10 bascule(s) C3', detail.inner_text())
                     self.assertIn('C3 seul actif', detail.inner_text())
@@ -184,7 +184,7 @@ class C3Tests(unittest.TestCase):
                     self.assertIn('Reprise observée', detail.inner_text())
                     for node in detail.locator('.sample-technical').all():
                         node.evaluate('(node)=>node.open=true')
-                    line = signal(frames).examples[0]['sources']['fin_contexte']
+                    line = next(sample['sources']['fin_contexte'] for sample in signal(frames).examples if 'fin_contexte' in sample['sources'])
                     link = detail.locator(f'[data-source-navigate="source:{line}"]').first
                     if url.startswith('http:'):
                         page.wait_for_function("!document.querySelector('[data-source-navigate]').disabled")

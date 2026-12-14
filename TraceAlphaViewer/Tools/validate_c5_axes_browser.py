@@ -40,16 +40,16 @@ class BrowserTests(unittest.TestCase):
                     fallback.write_text(build_diagnostic_report_html(incidents, frames), encoding='utf-8')
                     for index, url in enumerate((bridge.register(report), fallback.as_uri())):
                         page.goto(url)
+                        page.locator(f'[data-diagnostic-select^="{code}:"]').click()
                         group = page.locator(f'details[data-group^="{code}:"]')
                         text = group.locator(':scope > summary').inner_text()
                         self.assertIn('Critique', text)
                         if name == 'axes':
                             self.assertIn('12', page.locator('[data-axis=length] .axis-count').inner_text())
                             self.assertIn('12/12', re.sub(r'\s+', '', text))
-                            self.assertEqual(page.locator('details[data-group^="GLOBAL:"]').count(), 0)
+                            self.assertEqual(page.locator('[data-diagnostic-select^="GLOBAL:"]').count(), 0)
                         else:
                             self.assertIn('bloqué', text)
-                            group.locator(':scope > summary').click()
                             group.locator('.incident-series > summary').first.click()
                             group.locator('.sample-technical > summary').first.click()
                             self.assertIn('code moteur positif sans reprise', group.inner_text())

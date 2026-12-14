@@ -59,9 +59,9 @@ class RestorationTests(unittest.TestCase):
         incidents = build_diagnostics(frames, [], trace_origin=datetime(2025, 12, 31, 23))
         payload = build_report_payload(incidents, frames)
         robot = next(group for group in payload['groups'] if group['code'] == 'DemVidageComplet')
-        self.assertEqual([day['count'] for day in robot['daily']], [2, 0, 0])
-        self.assertEqual([sample['line'] for sample in robot['examples']], [2, 3])
-        self.assertEqual(robot['examples'][1]['display_time_str'], '31/12/2025 à 23:00:20')
+        self.assertEqual([day['count'] for day in robot['daily']], [0, 0, 2])
+        self.assertEqual([sample['line'] for sample in robot['examples']], [3, 2])
+        self.assertEqual(robot['examples'][0]['display_time_str'], '31/12/2025 à 23:00:20')
         old = deepcopy(incidents)
         for incident in old:
             if incident.code == 'DemVidageComplet':
@@ -94,8 +94,8 @@ class RestorationTests(unittest.TestCase):
                      if group['code'] == 'DemVidageComplet')
         self.assertEqual(robot['occurrence_count'], 24)
         self.assertEqual([day['count'] for day in robot['daily']], [12, 12])
-        self.assertEqual([day['example_count'] for day in robot['daily']], [5, 5])
-        self.assertEqual(robot['examples'][5]['line'], 15)
+        self.assertEqual([day['example_count'] for day in robot['daily']], [10, 0])
+        self.assertEqual([proof['line'] for proof in robot['examples']], list(range(25, 15, -1)))
         self.assertEqual(len(robot['examples']),10)
 
     def test_browser_sidebar_categories_days_navigation_pdf_and_legacy(self):
@@ -153,8 +153,9 @@ class RestorationTests(unittest.TestCase):
                         page.get_by_role('status').filter(has_text='positionné').wait_for()
                     self.assertTrue(page.locator('[data-orientation-category=flat_rotation]').evaluate('(node)=>node.open'))
                     self.assertEqual(page.locator('[data-orientation-list=flat_rotation] .orientation-proofs > .sample').count(), 2)
+                    robot_button = page.locator(f'[data-diagnostic-select="{robot["id"]}"]')
+                    robot_button.click()
                     card = page.locator(f'[data-group="{robot["id"]}"]')
-                    card.locator(':scope > summary').click()
                     self.assertEqual(card.locator('.robot-zero-day').count(), 2)
                     card.locator('.robot-day > summary').click()
                     button = card.locator('.robot-day [data-navigate]').nth(1)
@@ -170,10 +171,10 @@ class RestorationTests(unittest.TestCase):
                         button.click()
                         page.get_by_role('status').filter(has_text='positionné').wait_for()
                         thread.join(10)
-                        self.assertEqual(received[0]['line'], 3)
+                        self.assertEqual(received[0]['line'], 2)
                     else:
                         self.assertTrue(button.is_disabled())
-                    page.locator('[data-family]').select_option('robot')
+                    robot_button.click()
                     self.assertTrue(page.locator('.robot-day').evaluate('(node)=>node.open'))
                     self.assertTrue(page.locator('.camera-panel').evaluate('(node)=>node.open'))
                     with page.expect_download() as download:
@@ -197,13 +198,13 @@ class RestorationTests(unittest.TestCase):
                     old_robot['metrics'].pop(key, None)
                 page.evaluate('(payload)=>{document.body.innerHTML="<div id=legacy></div>";TraceReport.mount(document.querySelector("#legacy"),payload)}', legacy)
                 self.assertEqual(page.locator('[data-orientation-list=probable]').count(), 1)
-                page.locator(f'[data-group="{robot["id"]}"] > summary').click()
+                page.locator(f'[data-diagnostic-select="{robot["id"]}"]').click()
                 self.assertIn('Dates indisponibles', page.locator('.robot-days').inner_text())
                 for ratio, band in ((0.07, 'is-good'), (0.075, 'is-good'), (0.08, 'is-warning'), (0.12, 'is-warning'), (0.121, 'is-bad')):
                     legacy['unknown'] = dict(legacy['unknown'], total=1000, count=int(ratio*1000), ratio=ratio, alert=ratio>0.07)
                     page.evaluate('(payload)=>TraceReport.mount(document.querySelector("#legacy"),payload)', legacy)
                     self.assertIn(band, page.locator('.unknown-counter').get_attribute('class'))
-                    self.assertLessEqual(page.locator('.unknown-counter').bounding_box()['height'], 32)
+                    self.assertLessEqual(page.locator('.box-counters').bounding_box()['height'], 140)
                     self.assertEqual(page.locator('.unknown-alert').count(), 0)
                     self.assertEqual(page.locator('button.unknown-counter').count(), 0)
                 self.assertFalse(errors, errors)

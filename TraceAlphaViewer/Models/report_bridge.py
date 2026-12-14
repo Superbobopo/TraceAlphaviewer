@@ -1,5 +1,6 @@
 """Rapport local et navigation bornee vers sa vue source, sans appel Tk."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 from pathlib import Path
 from queue import Queue, Full, Empty
 import json
@@ -169,21 +170,102 @@ class ReportBridge:
                 if isinstance(line, int) and line > 0 and key == f'source:{line}':
                     examples.setdefault(key, {'line': line, 'code': code,
                                              'first_line': first_line, 'source_line': True})
+        def register_preview(sample, target):
+            if isinstance(sample.get('box_navigation'), dict):
+                target['box_navigation'] = sample['box_navigation']
         for group in payload['groups']:
             for sample in group.get('examples', []) + group.get('pick_examples', []):
                 examples[sample['id']] = {'line': sample['line'], 'code': group['code'],
                                           'first_line': sample.get('incident_line', group['first_line'])}
                 if group['code'] in ('T4_LENGTH', 'T5_WIDTH', 'T5_HEIGHT', 'GLOBAL', 'ORIENTATION'):
                     examples[sample['id']]['sample'] = sample
+                register_preview(sample, examples[sample['id']])
                 register_sources(sample, group['code'], sample.get('incident_line', group['first_line']))
         for sample in payload.get('measurement_examples', []):
             examples[sample['id']] = {'line': sample['line'], 'code': sample['code'],
                                       'first_line': sample['incident_line'], 'sample': sample}
+            register_preview(sample, examples[sample['id']])
             register_sources(sample, sample['code'], sample['incident_line'])
+        for rows in chain(payload.get('measurement_exclusion_examples', {}).values(),
+                          (family['examples'] for family in payload.get('technical_exclusion_families', {}).values())):
+            for sample in rows:
+                key = sample.get('navigation_id', '')
+                if key.startswith('exclusion-example:') and isinstance(sample.get('box_navigation'), dict):
+                    target = {'line': sample['line'], 'code': 'MEASUREMENT_EXCLUDED',
+                              'first_line': 0, 'source_line': True}
+                    register_preview(sample, target)
+                    examples[key] = target
+                else:
+                    register_sources({'context': [sample]}, 'MEASUREMENT_EXCLUDED', 0)
         for sample in payload.get('unknown', {}).get('examples', []):
             examples[sample['id']] = {'line': sample['line'], 'code': 'UNKNOWN',
                                       'first_line': sample.get('incident_line', 0)}
+            register_preview(sample, examples[sample['id']])
             register_sources(sample, 'UNKNOWN', sample.get('incident_line', 0))
+        for group in payload.get('robot_pick_examples', {}).values():
+            for rows in group.values():
+                for sample in rows:
+                    key = sample.get('navigation_id', '')
+                    if key.startswith('robot-example:') and isinstance(sample.get('box_navigation'), dict):
+                        target = {'line': sample['line'], 'code': 'ROBOT_PICK', 'first_line': 0, 'source_line': True}
+                        register_preview(sample, target)
+                        examples[key] = target
+                    else:
+                        register_sources({'context': [sample]}, 'ROBOT_PICK', 0)
+                    register_sources({'context': sample.get('turntable_steps', [])}, 'ROBOT_PICK', 0)
+                    if 't5_proof' in sample:
+                        register_sources({'context': [sample['t5_proof']]}, 'ROBOT_PICK', 0)
+        estimate = payload.get('alpha_qualified_picks') or payload.get('alpha_storage_estimate') or {}
+        alpha_groups = (group['occurrences'] for summary in (estimate, payload.get('before_robot_pick') or {})
+                        for groups in summary.get('details', {}).values() for group in groups.values())
+        camera_groups = (group['occurrences'] for summary in (estimate, payload.get('before_robot_pick') or {})
+                         for group in summary.get('camera_scenarios', {}).values())
+        for rows in chain(estimate.get('examples', {}).values(), alpha_groups, camera_groups):
+            for sample in rows:
+                key = sample.get('navigation_id', '')
+                if (key.startswith(('alpha-qualified:', 'alpha-estimate:', 'alpha-before-pick:')) and
+                        isinstance(sample.get('box_navigation'), dict)):
+                    target = {'line': sample['line'], 'code': 'ROBOT_PICK', 'first_line': 0, 'source_line': True}
+                    register_preview(sample, target)
+                    examples[key] = target
+                else:
+                    register_sources({'context': [sample]}, 'ROBOT_PICK', 0)
+                register_sources({'context': sample.get('proofs', [])}, 'ROBOT_PICK', 0)
+        outcomes = payload.get('robot_outcomes') or {}
+        omega_examples = chain(outcomes.get('examples', {}).values(),
+                               (family['examples'] for family in outcomes.get('unknown_followups', {}).values()))
+        for rows in omega_examples:
+            for sample in rows:
+                key = sample.get('navigation_id', '')
+                if key.startswith('omega-example:') and isinstance(sample.get('box_navigation'), dict):
+                    target = {'line': sample['line'], 'code': 'ROBOT_PICK', 'first_line': 0, 'source_line': True}
+                    register_preview(sample, target)
+                    examples[key] = target
+                else:
+                    register_sources({'context': [sample]}, 'ROBOT_PICK', 0)
+                line = sample['line']
+                replay = {'line': line, 'code': 'ROBOT_PICK', 'first_line': 0, 'source_line': True}
+                if key.startswith('omega-example:') and isinstance(sample.get('box_navigation'), dict):
+                    register_preview(sample, replay)
+                else:
+                    replay['rewind_seconds'] = 2
+                examples[f'omega-replay:{line}'] = replay
+                examples.setdefault(f'source:{line}', {'line': line, 'code': 'ROBOT_PICK',
+                                                      'first_line': 0, 'source_line': True})
+                if repass := sample.get('repass'):
+                    register_sources({'context': [repass]}, 'ROBOT_PICK', 0)
+        proofs = list(outcomes.get('authorization_examples', []))
+        for threshold in outcomes.get('thresholds', {}).values():
+            proofs.extend(threshold.get('proofs', []))
+            proofs.extend(threshold.get('valid_proofs', []))
+        register_sources({'context': [dict(proof, line=proof['alpha_line']) for proof in proofs
+                                     if 'alpha_line' in proof]}, 'ROBOT_PICK', 0)
+        repasses = outcomes.get('repasses', {})
+        steps = [step for chain in repasses.get('chains', []) for step in chain['steps']]
+        steps.extend(repasses.get('unknown_examples', []))
+        register_sources({'context': [dict(proof, line=proof['alpha_line']) for step in steps
+                                      for proof in step.get('alpha_proof', []) if 'alpha_line' in proof]},
+                         'ROBOT_PICK', 0)
         if self.closed.is_set():
             raise RuntimeError('La vue source est fermee.')
         key = secrets.token_urlsafe(12)

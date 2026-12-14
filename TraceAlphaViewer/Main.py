@@ -53,8 +53,14 @@ class TraceAlphaViewer(ctk.CTk):
         previous.hide()
         self.main_view = new_view
         self._apply_view_geometry()
-        if getattr(new_view, '_return_view', None) is not previous:
+        if getattr(new_view, '_return_view', None) is previous:
+            new_view._archive_root = getattr(previous, '_archive_root', None)
+        else:
             previous.destroy()
+            previous_archive = getattr(previous, '_archive_root', None)
+            if previous_archive is not None and previous_archive != getattr(new_view, '_archive_root', None):
+                from Models.trace_archive import discard_archive
+                discard_archive(previous_archive)
         self.main_view.show()
 
 

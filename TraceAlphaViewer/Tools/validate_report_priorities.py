@@ -1,6 +1,7 @@
 """Verifie les priorites terrain, les libelles et l'ouverture immediate du dialogue."""
 from pathlib import Path
 from types import SimpleNamespace
+from tempfile import TemporaryDirectory
 import sys
 import time
 import unittest
@@ -65,25 +66,41 @@ class ReportPriorityTests(unittest.TestCase):
             self.assertIn(f'{belt} eT:{code} - Err:', text)
             self.assertIn(context, text)
 
-    def test_dialog_does_not_scan_and_remembers_selection(self):
+    def test_dialog_directory_uses_desktop_or_project_fallback(self):
+        from Views.accueilView import PROJECT_ROOT, _trace_dialog_directory
+        with TemporaryDirectory() as temporary:
+            desktop = Path(temporary)
+            with patch('Views.accueilView.desktop_reports_dir', return_value=desktop/'Alpha reports'):
+                self.assertEqual(_trace_dialog_directory(), PROJECT_ROOT)
+                (desktop/'trace alpha').mkdir()
+                self.assertEqual(_trace_dialog_directory(), desktop/'trace alpha')
+        with patch('Views.accueilView.desktop_reports_dir', side_effect=OSError('Bureau inaccessible')):
+            self.assertEqual(_trace_dialog_directory(), PROJECT_ROOT)
+
+    def test_dialog_does_not_scan_and_always_restarts_at_trace_directory(self):
         from Views.accueilView import AccueilView
-        master = SimpleNamespace()
-        home = SimpleNamespace(master=master, _load=Mock(), _load_folder=Mock())
+        master = SimpleNamespace(_trace_dialog_directory=ROOT/'ancien')
+        home = SimpleNamespace(master=master, _load=Mock(), _load_folder=Mock(), _input_busy=lambda: False)
         for method, chooser, selected in [(AccueilView._open_file, 'askopenfilename', str(ROOT/'build'/'demo.old')),
                                            (AccueilView._open_folder, 'askdirectory', str(ROOT/'build'))]:
             with patch('Views.accueilView._find_trace_files', side_effect=AssertionError('Parcours interdit au clic')) as scan, \
-                 patch('Views.accueilView.filedialog.'+chooser, return_value=selected) as dialog:
+                 patch('Views.accueilView._trace_dialog_directory', return_value=ROOT/'trace alpha'), \
+                 patch('Views.accueilView.ask_trace_path', return_value=selected) as dialog:
                 started=time.perf_counter()
                 method(home)
                 self.assertLess(time.perf_counter()-started, .1)
                 scan.assert_not_called()
-                self.assertEqual(master._trace_dialog_directory, ROOT/'build')
                 dialog.assert_called_once()
-        with patch('Views.accueilView.filedialog.askopenfilename', return_value='') as dialog:
-            home = SimpleNamespace(master=master, _load=Mock())
-            AccueilView._open_file(home)
-            self.assertEqual(dialog.call_args.kwargs['initialdir'], str(ROOT/'build'))
-            home._load.assert_not_called()
+                self.assertEqual(dialog.call_args.kwargs['initialdir'], str(ROOT/'trace alpha'))
+                self.assertEqual(dialog.call_args.kwargs.get('folders_only', False), chooser == 'askdirectory')
+                loader = home._load if chooser == 'askopenfilename' else home._load_folder
+                loader.assert_called_once_with(selected)
+                loader.reset_mock()
+                dialog.reset_mock()
+                dialog.return_value = ''
+                method(home)
+                self.assertEqual(dialog.call_args.kwargs['initialdir'], str(ROOT/'trace alpha'))
+                loader.assert_not_called()
 
 
 if __name__ == '__main__':

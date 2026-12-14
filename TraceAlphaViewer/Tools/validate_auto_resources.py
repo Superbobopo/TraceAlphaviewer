@@ -126,6 +126,24 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual(policy['max_workers'], expected)
             governor.release(lease)
 
+    def test_single_trace_can_overlap_on_two_cores_with_memory(self):
+        small = Resources(8 * GIB, 4 * GIB, 2, True)
+        self.assertEqual(execution_policy(small, 2 * GIB, size=24 * MIB)['max_workers'], 2)
+        self.assertEqual(execution_policy(small, 2 * GIB, size=8 * MIB)['max_workers'], 1)
+        self.assertEqual(execution_policy(small, 256 * MIB, size=24 * MIB)['max_workers'], 1)
+        governor = ResourceGovernor(lambda: small, monitor=False)
+        with patch('Models.resource_policy.source_bytes', return_value=24 * MIB):
+            lease, policy = governor.reserve({'mode': 'file'})
+        self.assertEqual(policy['max_workers'], 2)
+        self.assertEqual(policy['budget_bytes'], 24 * MIB * 12 + 256 * MIB)
+        governor.release(lease)
+
+    def test_early_readers_follow_trace_size_and_available_budget(self):
+        desktop = Resources(32 * GIB, 16 * GIB, 16, True)
+        self.assertEqual(execution_policy(desktop, 8 * GIB, size=15 * MIB)['max_workers'], 1)
+        self.assertEqual(execution_policy(desktop, 8 * GIB, size=24 * MIB)['max_workers'], 4)
+        self.assertEqual(execution_policy(desktop, GIB, size=24 * MIB)['max_workers'], 2)
+
     def test_legacy_settings_are_ignored_without_writes(self):
         from Models.loading_client import LoadingSession
         resources = Resources(32 * GIB, 16 * GIB, 16, True)
@@ -294,6 +312,56 @@ class ParallelTests(unittest.TestCase):
     def test_pressure_fallback_preserves_all_diagnostics(self):
         with patch('Models.resource_policy.detect_resources', return_value=Resources()):
             self.check_diagnostics()
+
+    def test_text_projection_matches_frames_and_family_results(self):
+        from Models import diagnostic
+        from Models.diagnostic_parallel import analyze_family, read_text_projection
+        from Parser.trace_parser import parse_file
+
+        block = ('OUVERTURE DE LA TRACE le 31/10/2026\n'
+                 '31|23:57:18.0 version logiciel VBalpha: FICTIF\n'
+                 '31|23:57:18.0 tEA-T3: DEM-TRSF C4:1 C5:0 fgBfinT3:0 eT3:49 pT3:-210mm  \n'
+                 '31|23:57:18.3 tEA-T3: DEM-TRSF C4:1 C5:1 fgBfinT3:0 eT3:49 pT3:-205mm\n'
+                 '01|00:00:02.0 tEA-T3: ERREUR transfert EA->T3 -43\n')
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2]) as directory:
+            path = Path(directory) / 'TracAlpha1.old'
+            path.write_bytes((block + block).encode('latin-1'))
+            frames = diagnostic._frame_line_states(parse_file(str(path), min_dt=0.0))
+            projection = read_text_projection(str(path))
+            def relevant(lines):
+                return [(line, text, state.timestamp, state.timestamp_str) for line, text, state in lines]
+            self.assertEqual(relevant(projection), relevant(frames))
+            projected = analyze_family('trace', projection, None)
+            complete = analyze_family('trace', frames, None)
+            for groups in (projected, complete):
+                groups['camera']['cycles'] = [asdict(cycle) for cycle in groups['camera']['cycles']]
+            self.assertEqual(projected, complete)
+
+    def test_early_families_are_claimed_once_and_recover_missing_worker_results(self):
+        from Models.diagnostic_parallel import DiagnosticExecution, analyze_family, read_text_projection
+
+        def serializable(result):
+            result['camera']['cycles'] = [asdict(cycle) for cycle in result['camera']['cycles']]
+            return result
+
+        with tempfile.TemporaryDirectory(dir=APP.parent) as directory:
+            path = Path(directory) / 'TracAlpha1.old'
+            path.write_text('01|13:30:00.1 version logiciel VBalpha: FICTIF\n'
+                            '01|13:30:00.2 CubeStop:N\n'
+                            '01|13:30:00.3 CB1: ajout Hist_LectCB boite n1 0code(s) lu(s)\n', encoding='latin-1')
+            stat = path.stat()
+            lines = read_text_projection(str(path))
+            expected = serializable(analyze_family('trace', lines, None))
+            for filepath in (path, path.with_name('absente.old')):
+                with self.subTest(filepath=filepath.name):
+                    ended = []
+                    source = (str(filepath), stat.st_size, stat.st_mtime_ns)
+                    with patch('Models.resource_policy.launch_capacity', return_value=2):
+                        with DiagnosticExecution(lines, None, directory, {'max_workers': 3}, trace_source=source) as execution:
+                            self.assertEqual(len(execution.tasks), 2)
+                            actual = serializable(execution.finish(ended.append))
+                    self.assertEqual(actual, expected)
+                    self.assertCountEqual(ended, expected.keys())
 
     def check_diagnostics(self):
         from Models import diagnostic

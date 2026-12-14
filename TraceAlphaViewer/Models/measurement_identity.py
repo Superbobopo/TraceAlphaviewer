@@ -1,4 +1,25 @@
 """Identite produit et provenance communes aux comparaisons de dimensions."""
+import re
+
+
+_DET_TAG = re.compile(r'\[([A-Z][A-Z0-9_-]*)\]')
+_DET_PREFIX = re.compile(r'^ALPHA-DET-([A-Z][A-Z0-9]*)\b')
+
+
+def technical_reference_family(reference):
+    value = (reference or '').strip().upper()
+    if not value:
+        return 'Références absentes'
+    if value.startswith(('ALPHA-INC', 'ALPHA-DIF')) or 'UNKNOW' in value:
+        return 'Inconnues'
+    if value.startswith('ALPHA-DET-'):
+        tag = _DET_TAG.search(value)
+        if tag:
+            return 'ALPHA-DET-' + tag[1]
+        prefix = _DET_PREFIX.match(value)
+        if prefix and any(char not in '0123456789ABCDEF' for char in prefix[1]):
+            return 'ALPHA-DET-' + prefix[1]
+    return 'Autres codes techniques'
 
 
 def is_unknown_reference(reference):

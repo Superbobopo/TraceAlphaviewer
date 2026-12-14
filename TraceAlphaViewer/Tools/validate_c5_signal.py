@@ -80,13 +80,18 @@ class C5Tests(unittest.TestCase):
         self.assertNotIn('réparation confirmée', incident.examples[0]['detail'])
 
     def test_critical_cycle_virtual_and_c6_pulse(self):
-        incident = signal(fixture())
+        rows = fixture()
+        first_pulse = next(i for i, (_, text) in enumerate(rows) if 'C6:1' in text)
+        tick, text = rows[first_pulse]
+        rows.insert(first_pulse, (tick - 0.1, text.replace('C6:1', 'C6:10')))
+        rows.insert(first_pulse + 2, (tick + 0.1, text))
+        incident = signal(rows)
         self.assertEqual((incident.severity, incident.metrics['suspect_cycle_count']), ('error', 1))
         self.assertEqual(incident.metrics['virtual_creation_count'], 1)
         self.assertEqual(incident.metrics['incomplete_cycle_count'], 0)
         suspect = incident.metrics['episodes'][0]['cycles'][0]
         self.assertEqual((suspect['id_b'], suspect['id_alpha']), (230,32481))
-        self.assertIn('impulsion C6 observée', suspect['sources'])
+        self.assertEqual(suspect['sources']['impulsion C6 observée'], first_pulse + 2)
         self.assertIn('largeur < 2 mm et C9=0', suspect['sources'])
         self.assertTrue(any('pesée' in example['detail'] for example in incident.examples))
 
@@ -176,8 +181,8 @@ class C5Tests(unittest.TestCase):
             with FrameStore(result['store']) as frames:
                 group=next(row for row in build_report_payload(incidents,frames)['groups'] if row['code']=='C5_SIGNAL_ANOMALY')
                 self.assertEqual(len(group['series']),2)
-                self.assertIn('21/10/2026',group['series'][0]['start_time_str'])
-                self.assertIn('22/10/2026',group['series'][1]['start_time_str'])
+                self.assertIn('22/10/2026',group['series'][0]['start_time_str'])
+                self.assertIn('21/10/2026',group['series'][1]['start_time_str'])
                 for sample in group['examples']:
                     expected='c5-a.old' if sample['episode']==1 else 'c5-b.old'
                     self.assertIn(expected,sample['source_label'])
@@ -267,7 +272,7 @@ class C5Tests(unittest.TestCase):
                         self.assertNotIn('Trace analysée',text)
                         self.assertNotIn('bilan complet',text)
                         detail=page.locator('details[data-group^="C5_SIGNAL_ANOMALY:"]')
-                        detail.locator('> summary').click()
+                        page.locator('[data-diagnostic-select^="C5_SIGNAL_ANOMALY:"]').click()
                         for series in detail.locator('.incident-series').all():series.evaluate('(node)=>node.open=true')
                         self.assertIn('fantôme',detail.inner_text())
                         for node in detail.locator('.sample-technical').all():node.evaluate('(node)=>node.open=true')

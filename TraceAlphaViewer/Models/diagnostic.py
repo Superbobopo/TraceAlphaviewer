@@ -5,6 +5,8 @@ from operator import itemgetter
 from datetime import timedelta
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import NamedTuple
 
 from Models.dimension_check import (
     DIMENSION_TOLERANCE_MM,
@@ -14,19 +16,21 @@ from Models.dimension_check import (
 )
 from Models.et_codes import et_description
 from Models.diagnostic_knowledge import knowledge
-from Models.identification_analysis import identification_cycles, unknown_reference
+from Models.identification_analysis import identification_cycles, unknown_reference, unknown_t3_recovery
 from Models.state import MachineEvent, MachineState
 from Models.robot_drain import drain_metrics, drain_metric_text, TraceCalendar, date_drain_metrics, trace_period
+from Models.t5_list import t5_list_records as _iter_t5_list_records
 from Models.c2_analysis import analyze_c2, analyze_c3, signal_metric_text
 from Models.c5_analysis import analyze_c5, c5_metric_text, c5_is_critical
 from Models.dimension_check import dimension_severity
-from Models.trace_observations import analyze_motor_communication, analyze_code_modes, observation_metric_text, observations
+from Models.trace_observations import (
+    analyze_motor_communication, analyze_code_modes, analyze_turntable, observation_metric_text, observations,
+)
 from Models.trace_calendar import trace_calendar, TraceLines, clock_seconds, observation_clock
 from Models.diagnostic_summary import normalize_summary_incidents, motor_metrics
 
 
-@dataclass(frozen=True, slots=True)
-class DiagnosticState:
+class DiagnosticState(NamedTuple):
     """Projection immuable des seuls champs lus par les diagnostics de lignes."""
     timestamp: float
     timestamp_str: str
@@ -96,6 +100,8 @@ _CUBESTOP_TEA = re.compile(
 )
 _CUBESTOP_TEA_ERROR = re.compile(r'tEA-T3:\s+ERREUR transfert EA->T3\s+(-?\d+)', re.IGNORECASE)
 _CUBESTOP_TRANSFER_DONE = re.compile(r'le transfert \(EA->T3\) est termin', re.IGNORECASE)
+_T2_C4_TRANSFER_ERROR = re.compile(r'T2:\s+Transfert de T2->EA termin\S* sur ERREUR -88\b', re.I)
+C4_TRANSFER_ERRORS = (('T2', '-88'), ('T3', '-43'))
 _CAMERA_HIST = re.compile(
     r'\bCB([12]):\s+ajout Hist_LectCB .*?boite n\S*?(\d+)\s+(\d+)code\(s\) lu\(s\)',
     re.IGNORECASE,
@@ -113,7 +119,6 @@ _T5_WIDTH_C9_INVALID = re.compile(
     r'largeur lue sur T5\s*<\s*2mm\s+et\s+C9=1',
     re.IGNORECASE,
 )
-_T5_LIST_SEPARATORS = ("<Dc2>", chr(182))
 _T5_BOX_CREATE = re.compile(
     r"Cr\S*ation de la boite '([^']*)'\s+(.+?)\s+x=(\d+)"
     r"\s+\((\d+)x(\d+)x(\d+)\)\s+IdA:(\d+)",
@@ -242,7 +247,74 @@ def t2_c4_error_severity(metrics: dict) -> str:
     return 'error' if metrics.get('max_24h_count', 0) >= 10 else 'warning'
 
 
-def _build_motor_error_incidents(events: list[MachineEvent]) -> list[DiagnosticIncident]:
+def max_transfers_24h(timestamps):
+    times = sorted(timestamps)
+    left = maximum = 0
+    for right, timestamp in enumerate(times):
+        while timestamp - times[left] > 86400:
+            left += 1
+        maximum = max(maximum, right - left + 1)
+    return maximum
+
+
+def _c4_transfer_observations(line_states, grouped):
+    runs = []
+    explicit = {}
+    restarts = []
+    active = False
+    previous_time = None
+    recovery_count = 0
+    last_recovery = None
+    for line, text, state in line_states:
+        if 'version logiciel VBalpha:' in text:
+            runs.append(explicit)
+            restarts.append(line)
+            explicit = {}
+            active = False
+        if previous_time is not None and not -2 <= state.timestamp - previous_time <= 120:
+            active = False
+        previous_time = state.timestamp
+        key = None
+        if 'ERREUR -88' in text and _T2_C4_TRANSFER_ERROR.search(text):
+            key = ('T2', '-88')
+        elif 'EA->T3' in text:
+            error = _CUBESTOP_TEA_ERROR.search(text)
+            if error and error[1] == '-43':
+                key = ('T3', '-43')
+                active = True
+            elif active and 'erreur' not in text.lower() and _CUBESTOP_TRANSFER_DONE.search(text):
+                recovery_count += 1
+                last_recovery = {'line': line, 'time_str': state.timestamp_str}
+                active = False
+        if key:
+            explicit.setdefault(key, []).append(MachineEvent(
+                line, state.timestamp, state.timestamp_str, 'error', 'ERREUR',
+                f'{key[0]} en erreur eT:{key[1]}', text.strip()))
+    runs.append(explicit)
+
+    for key in C4_TRANSFER_ERRORS:
+        fallback = [[] for _ in runs]
+        for event in grouped.pop(key, []):
+            fallback[bisect_right(restarts, event.line_num)].append(event)
+        selected = [run.get(key) or events for run, events in zip(runs, fallback)]
+        effective = [event for events in selected for event in events]
+        if effective:
+            grouped[key] = effective
+    return recovery_count, last_recovery
+
+
+def c4_transfer_summary(belt, count, metrics):
+    detail = f'{count} tentative(s) de transfert en erreur.'
+    if belt == 'T2':
+        return f"{detail} Maximum sur 24 h glissantes : {metrics.get('max_24h_count', 0)}."
+    recovery = metrics.get('last_recovery')
+    if recovery:
+        return (f"{detail} Dernière reprise EA→T3 confirmée à {recovery['time_str']} "
+                f"(L.{recovery['line']}).")
+    return detail
+
+
+def _build_motor_error_incidents(events: list[MachineEvent], line_states=None) -> list[DiagnosticIncident]:
     grouped: dict[tuple[str, str], list[MachineEvent]] = {}
     for event in events:
         if event.kind != 'ERREUR':
@@ -255,6 +327,7 @@ def _build_motor_error_incidents(events: list[MachineEvent]) -> list[DiagnosticI
             continue
         grouped.setdefault((belt, code), []).append(event)
 
+    c4_observations = _c4_transfer_observations(line_states, grouped) if line_states else None
     incidents: list[DiagnosticIncident] = []
     for (belt, code), group in grouped.items():
         group.sort(key=lambda event: event.line_num)
@@ -278,16 +351,14 @@ def _build_motor_error_incidents(events: list[MachineEvent]) -> list[DiagnosticI
             confidence=str(rule.get('confidence', '')),
         )
         if belt == 'T2' and code == '-88':
-            times = sorted(event.timestamp for event in group)
-            left = 0
-            maximum = 0
-            for right, timestamp in enumerate(times):
-                while timestamp - times[left] > 86400:
-                    left += 1
-                maximum = max(maximum, right - left + 1)
+            maximum = max_transfers_24h(event.timestamp for event in group)
             incident.metrics = {'max_24h_count': maximum}
             incident.severity = t2_c4_error_severity(incident.metrics)
-            incident.summary += f" Maximum sur 24 h glissantes : {maximum} occurrence(s)."
+            incident.summary = c4_transfer_summary(belt, incident.count, incident.metrics)
+        if belt == 'T3' and code == '-43' and c4_observations is not None:
+            recovery_count, last_recovery = c4_observations
+            incident.metrics = {'confirmed_recovery_count': recovery_count, 'last_recovery': last_recovery}
+            incident.summary = c4_transfer_summary(belt, incident.count, incident.metrics)
         incidents.append(incident)
     return incidents
 
@@ -332,7 +403,7 @@ def _build_t4_diff_incidents(events: list[MachineEvent]) -> list[DiagnosticIncid
     incident.metrics = {'t4_diff_metrics_version': 1, 'max_abs_diff_mm': max_diff}
     incident.examples = [{'line': event.line_num, 'time_str': event.timestamp_str,
                           'box': '', 'barcode': '',
-                          'detail': f'{event.title} · {event.detail}'} for event in group[:10]]
+                          'detail': f'{event.title} · {event.detail}'} for event in group[-10:]]
     return [incident]
 
 
@@ -434,6 +505,12 @@ def _build_missing_t5_creation_incidents(events: list[MachineEvent]) -> list[Dia
     return incidents
 
 
+class _IncidentPosition(NamedTuple):
+    line_num: int
+    timestamp: float
+    timestamp_str: str
+
+
 class StateIncidentCollector:
     """Suit les attentes et blocages pendant le parcours commun des frames."""
 
@@ -450,13 +527,15 @@ class StateIncidentCollector:
             if item[0] is not None and (not suspicious or current != item[2]):
                 self._close_wait(belt)
             if suspicious:
+                position = _IncidentPosition(frame.line_num, frame.timestamp, frame.timestamp_str)
                 if item[0] is None:
-                    item[0], item[2] = frame, current
-                item[1] = frame
+                    item[0], item[2] = position, current
+                item[1] = position
         if (frame.state_T2 in ('WAIT-COND-TRSF', 'WAIT-FIN-TRSF')
                 and frame.C2 == 1 and frame.C3 == 1 and frame.C4 == 0):
-            self._blocked[0] = self._blocked[0] or frame
-            self._blocked[1] = frame
+            position = _IncidentPosition(frame.line_num, frame.timestamp, frame.timestamp_str)
+            self._blocked[0] = self._blocked[0] or position
+            self._blocked[1] = position
         elif self._blocked[0] is not None:
             self._close_block()
 
@@ -469,7 +548,7 @@ class StateIncidentCollector:
     def _close_block(self):
         first, last = self._blocked
         if first is not None and last.timestamp - first.timestamp >= 8.0:
-            self._blocks.extend(_build_t2_blocked_before_ea_incidents((first, last)))
+            self._blocks.append(_t2_blocked_before_ea_incident(first, last, knowledge('t2_block_before_ea')))
         self._blocked[:] = [None, None]
 
     def finish(self):
@@ -542,6 +621,31 @@ def _wait_incident(belt: str, state_name: str, start: MachineState, end: Machine
     )
 
 
+def _t2_blocked_before_ea_incident(start, last, rule):
+    return DiagnosticIncident(
+        severity='warning',
+        title='T2 -> EA - Boite probablement bloquee avant C4',
+        belt='T2',
+        code='T2-EA',
+        first_line=start.line_num,
+        last_line=last.line_num,
+        start_time=start.timestamp,
+        end_time=last.timestamp,
+        start_time_str=start.timestamp_str,
+        end_time_str=last.timestamp_str,
+        count=1,
+        summary=(
+            "C2 et C3 restent actifs pendant une demande de transfert vers EA "
+            f"sans allumage de C4 pendant environ {int(last.timestamp - start.timestamp)}s."
+        ),
+        symptom=str(rule.get('symptom', '')),
+        probable_causes=list(rule.get('causes', [])),
+        checks=list(rule.get('checks', [])),
+        confidence=str(rule.get('confidence', '')),
+        event_lines=[start.line_num, last.line_num],
+    )
+
+
 def _build_t2_blocked_before_ea_incidents(frames: list[MachineState]) -> list[DiagnosticIncident]:
     incidents: list[DiagnosticIncident] = []
     rule = knowledge('t2_block_before_ea')
@@ -562,54 +666,12 @@ def _build_t2_blocked_before_ea_incidents(frames: list[MachineState]) -> list[Di
             last = frame
             continue
         if start and last and last.timestamp - start.timestamp >= threshold:
-            incidents.append(DiagnosticIncident(
-                severity='warning',
-                title='T2 -> EA - Boite probablement bloquee avant C4',
-                belt='T2',
-                code='T2-EA',
-                first_line=start.line_num,
-                last_line=last.line_num,
-                start_time=start.timestamp,
-                end_time=last.timestamp,
-                start_time_str=start.timestamp_str,
-                end_time_str=last.timestamp_str,
-                count=1,
-                summary=(
-                    "C2 et C3 restent actifs pendant une demande de transfert vers EA "
-                    f"sans allumage de C4 pendant environ {int(last.timestamp - start.timestamp)}s."
-                ),
-                symptom=str(rule.get('symptom', '')),
-                probable_causes=list(rule.get('causes', [])),
-                checks=list(rule.get('checks', [])),
-                confidence=str(rule.get('confidence', '')),
-                event_lines=[start.line_num, last.line_num],
-            ))
+            incidents.append(_t2_blocked_before_ea_incident(start, last, rule))
         start = None
         last = None
 
     if start and last and last.timestamp - start.timestamp >= threshold:
-        incidents.append(DiagnosticIncident(
-            severity='warning',
-            title='T2 -> EA - Boite probablement bloquee avant C4',
-            belt='T2',
-            code='T2-EA',
-            first_line=start.line_num,
-            last_line=last.line_num,
-            start_time=start.timestamp,
-            end_time=last.timestamp,
-            start_time_str=start.timestamp_str,
-            end_time_str=last.timestamp_str,
-            count=1,
-            summary=(
-                "C2 et C3 restent actifs pendant une demande de transfert vers EA "
-                f"sans allumage de C4 pendant environ {int(last.timestamp - start.timestamp)}s."
-            ),
-            symptom=str(rule.get('symptom', '')),
-            probable_causes=list(rule.get('causes', [])),
-            checks=list(rule.get('checks', [])),
-            confidence=str(rule.get('confidence', '')),
-            event_lines=[start.line_num, last.line_num],
-        ))
+        incidents.append(_t2_blocked_before_ea_incident(start, last, rule))
     return incidents
 
 
@@ -629,6 +691,19 @@ def _build_cubestop_c4_blocked_incidents(
             break
     if not has_cubestop:
         return []
+
+    @lru_cache(maxsize=2048)
+    def facts(text):
+        lower = text.lower()
+        unicode_case = not text.isascii()
+        move = _CUBESTOP_MOVE.search(text) if unicode_case or 'cubestop' in lower else None
+        stuck = ((_TRACE_C4_STUCK_AFTER_EJECTS.search(text) or _TRACE_017.search(text))
+                 if unicode_case or '017-avt:' in lower or ('coinc' in lower and 'c4' in lower) else None)
+        tea = _CUBESTOP_TEA.search(text) if unicode_case or 'tea-t3:' in lower else None
+        error = _CUBESTOP_TEA_ERROR.search(text) if unicode_case or ('tea-t3:' in lower and 'erreur transfert' in lower) else None
+        done = _CUBESTOP_TRANSFER_DONE.search(text) if unicode_case or 'ea->t3' in lower else None
+        sample = (tea[1], int(tea[2]), int(tea[3]), int(tea[5]), int(tea[6])) if tea else None
+        return move, bool(stuck), error, sample, bool(done)
 
     attempts: list[dict[str, object]] = []
     last_haut: tuple[int, float, str, str] | None = None
@@ -681,7 +756,7 @@ def _build_cubestop_c4_blocked_incidents(
         active = None
 
     for line_num, text, state in line_states:
-        move = _CUBESTOP_MOVE.search(text)
+        move, explicit_stuck, error, sample, done = facts(text)
         if move:
             position = move.group(1).upper()
             reason = (move.group(2) or '').strip()
@@ -691,7 +766,6 @@ def _build_cubestop_c4_blocked_incidents(
             elif active:
                 close_attempt(force_issue=bool(active.get('near_end') or active.get('error_code')))
 
-        explicit_stuck = _TRACE_C4_STUCK_AFTER_EJECTS.search(text) or _TRACE_017.search(text)
         if explicit_stuck:
             if active is None:
                 active = start_attempt(line_num, state)
@@ -701,18 +775,12 @@ def _build_cubestop_c4_blocked_incidents(
             close_attempt(force_issue=True)
             continue
 
-        error = _CUBESTOP_TEA_ERROR.search(text)
         if error and active is not None:
             active['error_code'] = error.group(1)
             remember_line(active, line_num, state)
 
-        tea = _CUBESTOP_TEA.search(text)
-        if tea:
-            task = tea.group(1)
-            c4 = int(tea.group(2))
-            c5 = int(tea.group(3))
-            e_t3 = int(tea.group(5))
-            p_t3 = int(tea.group(6))
+        if sample:
+            task, c4, c5, e_t3, p_t3 = sample
             if (
                 task == 'DEM-TRSF'
                 and c4 == 1
@@ -724,7 +792,7 @@ def _build_cubestop_c4_blocked_incidents(
 
             if active is not None:
                 remember_line(active, line_num, state)
-                if c4 == 0 or c5 == 1 or _CUBESTOP_TRANSFER_DONE.search(text):
+                if c4 == 0 or c5 == 1 or done:
                     close_attempt(success=True)
                     continue
                 if c4 == 1 and c5 == 0 and task in {'DEM-TRSF', 'WAIT-FIN-TRSF', 'ERREUR'}:
@@ -734,7 +802,7 @@ def _build_cubestop_c4_blocked_incidents(
                     if e_t3 < 0 or task == 'ERREUR':
                         active['error_code'] = str(e_t3)
 
-        elif active is not None and _CUBESTOP_TRANSFER_DONE.search(text):
+        elif active is not None and done:
             close_attempt(success=True)
 
     close_attempt(force_issue=True)
@@ -750,11 +818,11 @@ def _build_cubestop_c4_blocked_incidents(
     event_lines: list[int] = []
     for item in attempts:
         error_code = f" eT3:{item['error_code']}" if item.get('error_code') else ""
-        if len(examples) < 4:
-            examples.append(
-                f"L.{item['first_line']}->{item['last_line']} "
-                f"C4 reste actif pendant transfert EA->T3{error_code}"
-            )
+        examples.append(
+            f"L.{item['first_line']}->{item['last_line']} "
+            f"C4 reste actif pendant transfert EA->T3{error_code}"
+        )
+        del examples[:-4]
         key_lines = [int(item['first_line']), int(item['last_line'])]
         key_lines.extend(line for line in item.get('lines', []) if isinstance(line, int))
         for line in key_lines:
@@ -777,7 +845,7 @@ def _build_cubestop_c4_blocked_incidents(
         summary=(
             f"{len(attempts)} tentative(s) suspecte(s): le CubeStop est commande en haut, "
             "le transfert EA->T3 est demande, mais C4 reste actif et C5 ne voit pas la boite. "
-            f"Exemples: {'; '.join(examples)}."
+            f"Derniers exemples: {'; '.join(reversed(examples))}."
         ),
         symptom=str(rule.get('symptom', '')),
         probable_causes=list(rule.get('causes', [])),
@@ -872,13 +940,15 @@ def _build_t4_init_loop_incidents(
     events: list[MachineEvent],
 ) -> list[DiagnosticIncident]:
     incidents: list[DiagnosticIncident] = []
-    line_numbers = [row[0] for row in line_states]
-    events = sorted(events, key=lambda event: event.line_num)
-    event_numbers = [event.line_num for event in events]
     markers: list[tuple[int, str, MachineState | MachineEvent]] = []
     for line_num, text, state in line_states:
         if ('initmachine:' in text.lower() or not text.isascii()) and _TRACE_T4_INIT_REQUEST.search(text):
             markers.append((line_num, 'init', state))
+    if len(markers) < _T4_INIT_MIN_REPEAT:
+        return incidents
+    line_numbers = [row[0] for row in line_states]
+    events = sorted(events, key=lambda event: event.line_num)
+    event_numbers = [event.line_num for event in events]
     for event in events:
         if _is_t4_normal_cycle_event(event):
             markers.append((event.line_num, 'reset', event))
@@ -1092,8 +1162,11 @@ def _build_communication_and_mode_incidents(line_states, origin=None):
     periods=analyze_code_modes(line_states,origin)
     metrics={'observation_metrics_version':1,'episode_count':len(periods),'episodes':periods,
              'request_count':sum(row['request_count'] for row in periods)}
-    return incidents+_observation_incident('CAMERA_CODE_MODE','Lecture de codes-barres autorisée','IDENTIF',
-        'warning',len(periods),metrics,'camera_code_mode')
+    incidents.extend(_observation_incident('CAMERA_CODE_MODE','Lecture de codes-barres autorisée','IDENTIF',
+        'warning',len(periods),metrics,'camera_code_mode'))
+    metrics = analyze_turntable(line_states, origin)
+    return incidents + _observation_incident('TURNTABLE_COMMAND', 'Plateau tournant', 'ROBOT',
+        'warning' if metrics['refused_count'] else 'info', metrics['episode_count'], metrics, 'turntable_command')
 
 
 def _build_dp_incidents(stats,line_states,origin=None):
@@ -1147,24 +1220,17 @@ def _build_alpha_card_reset_incident(
     line_states: list[tuple[int, str, MachineState]],
 ) -> list[DiagnosticIncident]:
     readings: list[tuple[int, int, MachineState]] = []
-    reading_days: dict[int, int] = {}
-    elapsed = 0.0
-    previous = None
+
+    @lru_cache(maxsize=2048)
+    def uptime(text):
+        match = (_ALPHA_RESET_UPTIME.search(text)
+                 if 'reset carte alpha' in text.lower() or not text.isascii() else None)
+        return int(match[1]) if match is not None else None
+
     for line_num, text, state in line_states:
-        seconds = clock_seconds(state.timestamp_str)
-        if seconds is not None:
-            if previous is None:
-                elapsed = seconds
-            else:
-                delta = state.timestamp - previous[0]
-                # Le compteur firmware revient a 1 au changement de mois.
-                elapsed += delta if delta > -86400 else (seconds - previous[1]) % 86400
-            previous = (state.timestamp, seconds)
-        match = _ALPHA_RESET_UPTIME.search(text)
-        if match:
-            readings.append((line_num, int(match.group(1)), state))
-            if seconds is not None:
-                reading_days[line_num] = int(elapsed // 86400)
+        value = uptime(text)
+        if value is not None:
+            readings.append((line_num, value, state))
     if not readings:
         return []
 
@@ -1206,6 +1272,25 @@ def _build_alpha_card_reset_incident(
             event_lines=[first_line, last_line] if first_line != last_line else [first_line],
             metrics={'trace_duration': trace_duration},
         )]
+
+    reset_lines = {current[0] for _, current, _ in resets}
+    reading_days: dict[int, int] = {}
+    elapsed = 0.0
+    previous = previous_state = seconds = None
+    for line_num, text, state in line_states:
+        if state is not previous_state:
+            previous_state = state
+            seconds = clock_seconds(state.timestamp_str)
+            if seconds is not None:
+                if previous is None:
+                    elapsed = seconds
+                else:
+                    delta = state.timestamp - previous[0]
+                    # Le compteur du firmware revient à 1 au changement de mois.
+                    elapsed += delta if delta > -86400 else (seconds - previous[1]) % 86400
+                previous = (state.timestamp, seconds)
+        if seconds is not None and line_num in reset_lines and uptime(text) is not None:
+            reading_days[line_num] = int(elapsed // 86400)
 
     event_lines: list[int] = []
     evidence: list[str] = []
@@ -1412,26 +1497,6 @@ def _build_dimension_incidents(frames, line_states, measurement_analysis=None):
     return incidents
 
 
-def _iter_t5_list_records(text: str) -> list[list[str]]:
-    if 'ALPHA:T5-LIST-PACK' not in text:
-        return []
-    records: list[list[str]] = []
-    for separator in _T5_LIST_SEPARATORS:
-        if separator not in text:
-            continue
-        for part in text.split('@'):
-            if separator not in part:
-                continue
-            fields = part.split(separator)
-            if fields and fields[0] == '':
-                fields = fields[1:]
-            if len(fields) >= 23 and fields[0].isdigit():
-                records.append(fields)
-        if records:
-            break
-    return records
-
-
 def _t5_box_label(info: dict[str, object]) -> str:
     parts: list[str] = []
     if info.get('id'):
@@ -1452,6 +1517,16 @@ def _build_stale_unmeasured_t5_incidents(
     previous_cycles = []
     no_space_lines: list[tuple[int, float, str]] = []
     recent_vidage_line = 0
+
+    @lru_cache(maxsize=2048)
+    def relevant(text):
+        lower = text.lower()
+        if text.isascii() and not ('ation de la boite' in lower or 'ajoutbtt5' in lower or 'maj' in lower
+                or 'supp.' in lower or 'suppression de la boite' in lower or 'suppr.' in lower
+                or 'pas assez de place' in lower or 'dem-vidage' in lower or 'demande de vidage complet' in lower
+                or 'avvidecompletdet5' in lower or 'alpha:t5-list-pack' in lower):
+            return False
+        return _T5_STALE_RELEVANT.search(text) is not None
 
     def ensure_box(id_a: int, line_num: int, state: MachineState) -> dict[str, object]:
         info = boxes.get(id_a)
@@ -1486,13 +1561,7 @@ def _build_stale_unmeasured_t5_incidents(
         return info
 
     for line_num, text, state in line_states:
-        lower = text.lower()
-        if text.isascii() and not any(token in lower for token in (
-                'ation de la boite', 'ajoutbtt5', 'maj', 'supp.', 'suppression de la boite',
-                'suppr.', 'pas assez de place', 'dem-vidage', 'demande de vidage complet',
-                'avvidecompletdet5', 'alpha:t5-list-pack')):
-            continue
-        if not _T5_STALE_RELEVANT.search(text):
+        if not relevant(text):
             continue
         if _T5_NO_SPACE.search(text):
             no_space_lines.append((line_num, state.timestamp, state.timestamp_str))
@@ -1644,7 +1713,7 @@ def _build_stale_unmeasured_t5_incidents(
 
 
 def _build_t5_drive_incidents(line_states, origin=None):
-    from Models.t5_drive_analysis import analyze_t5_drive
+    from Models.t5_drive_analysis import analyze_t5_drive, drive_severity
 
     incidents = []
     rule = knowledge('t5_drive_suspected')
@@ -1659,9 +1728,10 @@ def _build_t5_drive_incidents(line_states, origin=None):
         detail = (f"{label} — {row['barcode']} {row['name']}. {t4} ; "
                   f"absence hauteur, largeur <2 mm avec C9={row['width']['c9']}, puis suppression informatique.")
         cycle = {key: ({k: v for k, v in value.items() if k not in {'detail', 'label'}}
-                       if isinstance(value, dict) else value) for key, value in row.items()}
+                       if isinstance(value, dict) else value) for key, value in row.items()
+                 if key != 'max_2h_active_count'}
         incidents.append(DiagnosticIncident(
-            severity='error', title="T5 — défaut d’entraînement mécanique suspecté",
+            severity=drive_severity(row['max_2h_active_count']), title="T5 — défaut d’entraînement mécanique suspecté",
             belt='T5', code='T5_DRIVE_SUSPECTED', count=1,
             first_line=first['line'], last_line=last['line'],
             start_time=first['time'], end_time=last['time'],
@@ -1672,7 +1742,8 @@ def _build_t5_drive_incidents(line_states, origin=None):
             event_lines=[item['line'] for item in proofs],
             examples=[dict(item, box=label, barcode=row['barcode'], name=row['name'],
                            detail=f"{item['label']} : {item['detail']}") for item in proofs],
-            metrics={'t5_drive_metrics_version': 1, 'cycle_count': 1, 'cycle': cycle},
+            metrics={'t5_drive_metrics_version': 2, 'cycle_count': 1, 'cycle': cycle,
+                     'max_2h_active_count': row['max_2h_active_count']},
         ))
     return incidents
 
@@ -1683,7 +1754,8 @@ def _build_c9_invalid_width_incidents(
     matches = [
         (line_num, state.timestamp, state.timestamp_str)
         for line_num, text, state in line_states
-        if ('largeur lue sur t5' in text.lower() or not text.isascii()) and _T5_WIDTH_C9_INVALID.search(text)
+        if '<' in text and ('largeur lue sur t5' in text.lower() or not text.isascii())
+        and _T5_WIDTH_C9_INVALID.search(text)
     ]
     if not matches:
         return []
@@ -1760,14 +1832,15 @@ def _camera_stats(
     decoding = {'version': 1, 'available': True, 'total': 0, 'CB1': 0, 'CB2': 0}
 
     def observe_camera(line_num, text, state):
-        if 'cb' not in text.lower():
+        lower = text.lower()
+        if 'cb' not in lower:
             return
-        match = _CAMERA_HIST.search(text)
+        match = _CAMERA_HIST.search(text) if 'hist_lectcb' in lower or not text.isascii() else None
         if match:
             hist_samples.append((line_num, state.timestamp, state.timestamp_str))
 
-        match = _CAMERA_SUCCESS_READER.search(text)
-        if match and 'PR' in text:
+        match = _CAMERA_SUCCESS_READER.search(text) if 'PR' in text else None
+        if match:
             reader = f'CB{match.group(1)}'
             expected = set(_CAMERA_EXPECTED.get(reader, ()))
             for token in _CAMERA_SUCCESS_TOKEN.finditer(text):
@@ -1805,7 +1878,7 @@ def _camera_stats(
                 recovery['cb2_recovered_count'] += 1
             else:
                 recovery['chronology_unconfirmed_count'] += 1
-        if cycle.creation and not cycle.refusals and not cycle.dp_final:
+        if cycle.creation and not cycle.refusals and not cycle.dp_final and not unknown_t3_recovery(cycle):
             line, ref, timestamp, time_str, name = cycle.creation
             if unknown_reference(ref) and 'unknow' in name.lower():
                 created_unknown.append((line, ref, timestamp, time_str, frozenset(cycle.unknown_readers)))
@@ -2026,9 +2099,10 @@ def _unknown_report_stats(stats: dict) -> dict:
     for line, ref, _, time_str, readers in stats['created_unknown']:
         bucket = _camera_unknown_bucket(readers)
         buckets[bucket] += 1
-        if bucket == 'CB1+CB2' and len(examples) < 10:
+        if bucket == 'CB1+CB2':
             examples.append({'line': line, 'time_str': time_str, 'barcode': ref,
                              'box': '', 'detail': 'Boîte finale UNKNOWN après CB1 et CB2.'})
+            del examples[:-10]
     total = len(stats['all_hist_boxes'])
     count = buckets['CB1+CB2']
     rule = knowledge('camera_unknown_rate')
@@ -2038,12 +2112,35 @@ def _unknown_report_stats(stats: dict) -> dict:
             'causes': list(rule.get('causes', []))}
 
 
-def camera_report_stats(frames: list[MachineState], *, stats=None) -> dict[str, object]:
+def _add_good_box_stats(stats, measurement_analysis, line_states):
+    from Models.robot_drain import robot_pick_summary
+    evidence = {}
+    finals = measurement_analysis['finals']
+    if extra := measurement_analysis.get('robot_measurements'):
+        finals = [*finals, *extra]
+    count, breakdown = robot_pick_summary(stats['cycles'], finals, line_states,
+                                          measurement_analysis.get('excluded_cycles'), evidence)
+    stats['good_boxes'] = {
+        'version': 3,
+        'count': count,
+        'total': len(stats['all_hist_boxes']),
+    }
+    stats['robot_pick_breakdown'] = breakdown
+    if evidence:
+        stats['robot_pick_evidence'] = evidence
+
+
+def camera_report_stats(frames: list[MachineState], *, stats=None, measurement_analysis=None) -> dict[str, object]:
     """Statistiques de lecture camera pour le rapport terrain."""
     if stats is None:
         line_states = _frame_line_states(frames)
         stats = _camera_stats(line_states)
         stats['trace'] = trace_calendar(line_states)
+        if measurement_analysis is None and isinstance(frames, (list, tuple)):
+            from Models.measurement_analysis import analyze_measurements
+            measurement_analysis = analyze_measurements(frames)
+        if measurement_analysis is not None:
+            _add_good_box_stats(stats, measurement_analysis, line_states)
     success_by_reader = stats['success_by_reader']
     reader_boxes = stats['reader_boxes']
     reader_zero_boxes = stats['reader_zero_boxes']
@@ -2102,6 +2199,9 @@ def camera_report_stats(frames: list[MachineState], *, stats=None) -> dict[str, 
         'alerts': alerts,
         'note': 'CB1 = cameras 1, 2, 4, 5, 6. CB2 = camera 3.',
         'unknown': _unknown_report_stats(stats),
+        'good_boxes': stats.get('good_boxes'),
+        'robot_pick_breakdown': stats.get('robot_pick_breakdown'),
+        **({'robot_pick_evidence': stats['robot_pick_evidence']} if 'robot_pick_evidence' in stats else {}),
         'trace': stats.get('trace', {}),
     }
 
@@ -2138,10 +2238,15 @@ def build_diagnostics(
                       'communication': 'Communication et modes', 'resets': 'Redemarrages Alpha',
                       'stale': 'Blocages T5', 'cubestop': 'CubeStop / C4',
                       't5_drive': 'Entrainement T5'} if parallel_execution else {}
+    early = getattr(parallel_execution, 'trace_source', None) is not None
+    if early:
+        parallel_names.update(c9='Capteur C9', camera='Cameras / identification')
+        if robot_box_analysis is None:
+            parallel_names['messages'] = 'Messages et robot'
     deferred = []
 
     def family(key, operation):
-        if parallel_execution:
+        if key in parallel_names:
             deferred.append((len(incidents), key))
         else:
             incidents.extend(operation())
@@ -2158,12 +2263,20 @@ def build_diagnostics(
         if progress_cb is not None and total:
             progress_cb(active, completed + weights[active] * min(1.0, done / total), total_work)
 
+    def completed_family(key):
+        nonlocal completed
+        if key not in parallel_names:
+            return
+        completed += weights[parallel_names[key]]
+        if progress_cb:
+            progress_cb(parallel_names[key], completed, total_work)
+
     incidents: list[DiagnosticIncident] = []
     stage('Lignes diagnostiques')
     if line_states is None:
         line_states = _frame_line_states(frames)
     stage('Evenements')
-    incidents.extend(_build_motor_error_incidents(events))
+    incidents.extend(_build_motor_error_incidents(events, line_states))
     t4_incidents = _build_t4_diff_incidents(events)
     if t4_incidents:
         wanted = {line for incident in t4_incidents for line in
@@ -2196,7 +2309,7 @@ def build_diagnostics(
     stage('Initialisations T4')
     incidents.extend(_build_t4_init_loop_incidents(line_states, events))
     stage('Messages et robot')
-    incidents.extend(_build_text_pattern_incidents(line_states, trace_origin,
+    family('messages', lambda: _build_text_pattern_incidents(line_states, trace_origin,
                      (frames[0].timestamp, frames[-1].timestamp) if frames else None, trace_metadata_output,
                      robot_box_analysis))
     stage('Redemarrages Alpha')
@@ -2204,16 +2317,32 @@ def build_diagnostics(
     stage('Blocages T5')
     family('stale', lambda: _build_stale_unmeasured_t5_incidents(line_states))
     stage('Capteur C9')
-    incidents.extend(_build_c9_invalid_width_incidents(line_states))
+    from Models.t5_removal_analysis import build_removal_incidents
+    family('c9', lambda: _build_c9_invalid_width_incidents(line_states) +
+                         build_removal_incidents(line_states, trace_origin))
     stage('Entrainement T5')
     family('t5_drive', lambda: _build_t5_drive_incidents(line_states, trace_origin))
     stage('Dimensions')
+    export_camera = camera_report_output is not None or camera_stats_output is not None
+    if export_camera and measurement_analysis is None:
+        from Models.measurement_analysis import analyze_measurements
+        measurement_analysis = analyze_measurements(frames)
     incidents.extend(_build_dimension_incidents(frames, line_states, measurement_analysis))
     stage('Cameras / identification')
-    camera_stats = _camera_stats(line_states, progress_cb=camera_progress if progress_cb else None)
+    collected = parallel_execution.finish(completed_family) if early else None
+    if collected is not None and isinstance(line_states, TraceLines) and line_states.calendar is None:
+        line_states.calendar = collected['calendar']
+    camera_stats = (collected['camera'] if collected is not None else
+                    _camera_stats(line_states, progress_cb=camera_progress if progress_cb else None))
+    if early and 'messages' in parallel_names:
+        collected['messages'], period = collected['messages']
+        if trace_metadata_output is not None:
+            trace_metadata_output.update(period)
     stage('Peremptions')
     incidents.extend(_build_dp_incidents(camera_stats,line_states,trace_origin))
     stage('Bilans cameras')
+    if export_camera:
+        _add_good_box_stats(camera_stats, measurement_analysis, line_states)
     if camera_report_output is not None:
         camera_stats['trace'] = trace_calendar(line_states)
         camera_report_output.update(camera_report_stats(frames, stats=camera_stats))
@@ -2225,12 +2354,8 @@ def build_diagnostics(
     incidents.extend(_build_inactive_camera_incident(camera_stats))
 
     if parallel_execution:
-        def completed_family(key):
-            nonlocal completed
-            completed += weights[parallel_names[key]]
-            if progress_cb:
-                progress_cb(parallel_names[key], completed, total_work)
-        collected = parallel_execution.finish(completed_family)
+        if collected is None:
+            collected = parallel_execution.finish(completed_family)
         for position, key in reversed(deferred):
             incidents[position:position] = collected[key]
 

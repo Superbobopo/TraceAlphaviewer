@@ -15,6 +15,10 @@ _NON_ALPHATISABLE = re.compile(
     r"idCB([12]):\s+la r\S*f\.\s+(\d+)\s+n'est pas dans les tables.*?"
     r'\((r\S*f\.\s+non\s+Alphatisable\b.*)\)\s*$', re.I)
 _CB2_SOURCE = re.compile(r'idCB2:.*?idCB1\.Ref:(\S+)', re.I)
+_CB2_LAUNCH = re.compile(r"idCB2:\s*Lance l'identification", re.I)
+_T3_WEIGH_WARNING = re.compile(r'tEA-T3:.*?le poids . vide de la balance est plus lourd', re.I)
+_T3_VIRTUAL = re.compile(r'tEA-T3:\s*ajout boite virtuelle sur T3\s+(\S+)\s+([+-]?\d+(?:[,.]\d+)?)\s*g\b', re.I)
+_CUBESTOP_CONFIGURATION = re.compile(r'\bCubeStop:([YN])\b', re.I)
 _ID_B = re.compile(r'idCB2:.*?\(Nboite=\s*(\d+)\)', re.I)
 _T4_ID = re.compile(r'transfert T3->T4 termin.*?idB=(\d+)', re.I)
 _CREATE = re.compile(r"Cr\S*ation de la boite '([^']*)'\s+(.+?)(?:\s+x=|$)", re.I)
@@ -31,7 +35,8 @@ _RAW_RECORD = re.compile(r'<Soh>(\d+)<Dc2>(.*?)<Dc2>')
 _PHOTO_REQUEST = re.compile(r'idCB([12]):.*?demande prise photos',re.I)
 _RELEVANT = re.compile(
     r'CB[12]:|EA->T3|T2->EA|T3->T4|Cr\S*ation de la boite|AjoutBtT5|'
-    r'T4 vers T5|manque la DP|Change|DataArrival\[|version logiciel VBalpha:', re.I)
+    r'T4 vers T5|manque la DP|Change|DataArrival\[|version logiciel VBalpha:|'
+    r'CubeStop:|boite virtuelle sur T3|poids . vide de la balance', re.I)
 
 _CAMERA = 1
 _TRANSFER_ROW = 2
@@ -43,13 +48,20 @@ _DP_RENAME_ROW = 64
 _RAW_ROW = 128
 _CONTROL_ROW = 256
 _ALL_ROWS = 511
+_NO_CAMERA_MATCHES = (None,) * 8
 
 
-def _identification_candidates(text):
+def _special_case_letters(text):
+    return not text.isascii() and (
+        '\u0130' in text or '\u0131' in text or '\u017f' in text or '\u212a' in text)
+
+
+def _identification_candidates(text, lower=None):
     # Les correspondances Unicode de re.I gardent le parcours complet.
-    if not text.isascii():
+    if _special_case_letters(text):
         return _ALL_ROWS
-    lower = text.lower()
+    if lower is None:
+        lower = text.lower()
     flags = 0
     if 'cb1:' in lower or 'cb2:' in lower:
         flags |= _CAMERA | _RAW_ROW
@@ -69,7 +81,23 @@ def _identification_candidates(text):
         flags |= _RAW_ROW
     if 't2->ea' in lower or 'version logiciel vbalpha:' in lower:
         flags |= _CONTROL_ROW
+    if 'cubestop:' in lower or 'boite virtuelle sur t3' in lower or 'vide de la balance' in lower:
+        flags |= _CONTROL_ROW
     return flags
+
+
+def _camera_matches(text, lower):
+    unicode_case = _special_case_letters(text)
+    source = _CB2_SOURCE.search(text) if unicode_case or 'idcb1.ref:' in lower else None
+    launch = _CB2_LAUNCH.search(text) if unicode_case or "lance l'identification" in lower else None
+    request = _PHOTO_REQUEST.search(text) if unicode_case or 'demande prise photos' in lower else None
+    raw = _RAW_CAMERA.search(text) if 'PR<Soh>' in text else None
+    history = _HIST.search(text) if unicode_case or 'hist_lectcb' in lower else None
+    refusal = ((_NON_ALPHATISABLE.search(text) or _REFUSED.search(text))
+               if unicode_case or 'pas dans les tables' in lower else None)
+    result = _RESULT.search(text) if '-->' in text else None
+    id_b = _ID_B.search(text) if unicode_case or '(nboite=' in lower else None
+    return source, launch, request, raw, history, refusal, result, id_b
 
 
 def unknown_reference(reference: str) -> bool:
@@ -96,12 +124,27 @@ class IdentificationCycle:
     dp_recoveries: list[dict] = field(default_factory=list)
     dp_final: list[dict] = field(default_factory=list)
     raw_codes: list[dict] = field(default_factory=list)
+    t3_recoveries: list[dict] = field(default_factory=list)
+    cb2_hist_at_creation: int = 0
 
     def root(self):
         if self.parent is not None:
             self.parent = self.parent.root()
             return self.parent
         return self
+
+
+def unknown_t3_recovery(cycle):
+    """Retourne la preuve de récupération liée au dernier résultat CB2 du cycle."""
+    if not cycle.t3_recoveries or not cycle.creation or cycle.refusals or cycle.dp_final:
+        return None
+    creation_line, reference, _, _, label = cycle.creation
+    if not unknown_reference(reference) or 'unknow' not in label.lower():
+        return None
+    matching = [proof for proof in cycle.t3_recoveries if proof['reference'] == reference
+                and proof['cb2_hist_line'] == cycle.cb2_hist_at_creation
+                and proof['cb2_result_line'] < creation_line]
+    return matching[0] if len(matching) == 1 else None
 
 
 def identification_cycles(line_states, *, dp_output=None, progress_cb=None, camera_row_cb=None):
@@ -115,7 +158,19 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
     pending_dp = None
     unassigned_dp = []
     raw_pending = {}
-    candidate_flags = lru_cache(maxsize=2048)(_identification_candidates)
+    cube_stop = None
+    weigh_warning = None
+    virtual_box = None
+    recovery = None
+    @lru_cache(maxsize=2048)
+    def line_facts(text):
+        lower = text.lower()
+        flags = _identification_candidates(text, lower)
+        non_ascii = not text.isascii()
+        if not flags or (non_ascii and not _RELEVANT.search(text)):
+            return 0, False, _NO_CAMERA_MATCHES
+        matches = _camera_matches(text, lower) if flags & _CAMERA else _NO_CAMERA_MATCHES
+        return flags, non_ascii or bool(flags & _CAMERA), matches
     try:
         total = len(line_states)
     except TypeError:
@@ -173,13 +228,15 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
             left.reader_first_success_lines[reader] = min(left.reader_first_success_lines.get(reader, line), line)
         left.unknown_readers.update(right.unknown_readers)
         left.refusals.extend(right.refusals)
-        for key in ('dp_attempts','dp_recoveries','dp_final','raw_codes'):
+        for key in ('dp_attempts','dp_recoveries','dp_final','raw_codes','t3_recoveries'):
             getattr(left,key).extend(getattr(right,key))
         left.references.update(right.references)
         if right.result_line > left.result_line:
             left.reference, left.result_line = right.reference, right.result_line
         left.id_b = left.id_b or right.id_b
         left.id_alpha = left.id_alpha or right.id_alpha
+        if not left.creation:
+            left.cb2_hist_at_creation = right.cb2_hist_at_creation
         left.creation = left.creation or right.creation
         return left
 
@@ -195,10 +252,10 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
         if pending_dp and state.timestamp-pending_dp['time']>120:
             if not pending_dp.get('attributed'):unassigned_dp.append(pending_dp)
             pending_dp=None
-        flags = candidate_flags(text)
-        if not flags or (not text.isascii() and not _RELEVANT.search(text)):
+        flags, notify_camera, matches = line_facts(text)
+        if not flags:
             continue
-        if camera_row_cb is not None and flags & _CAMERA:
+        if camera_row_cb is not None and notify_camera:
             camera_row_cb(line, text, state)
         # Une reouverture du fichier de trace ne redemarre pas la machine.
         if 'version logiciel VBalpha:' in text:
@@ -210,18 +267,37 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
             failed_ea = False
             attempts = {}
             raw_pending = {}
+            cube_stop = None
+            weigh_warning = virtual_box = recovery = None
+
+        if flags & _CONTROL_ROW:
+            if configuration := _CUBESTOP_CONFIGURATION.search(text):
+                cube_stop = configuration[1].upper()
+            if _T3_WEIGH_WARNING.search(text):
+                weigh_warning = dp_proof(line, state)
+                virtual_box = recovery = None
+            elif virtual := _T3_VIRTUAL.search(text):
+                virtual_box = None
+                if (weigh_warning and unknown_reference(virtual[1])
+                        and abs(state.timestamp - weigh_warning['time']) <= 120):
+                    virtual_box = dp_proof(line, state, reference=virtual[1], weight_delta_g=virtual[2],
+                                           weight_line=weigh_warning['line'], cube_stop=cube_stop)
+                weigh_warning = None
+                recovery = None
 
         if 'ERREUR transfert EA->T3' in text:
             failed_ea = True
 
         if 'le transfert (EA->T3) est termin' in text:
             complete_ea()
+            weigh_warning = virtual_box = recovery = None
         if 'T2: Transfert de T2->EA termin' in text:
             complete_ea()
             slots['ea'] = None
 
         match = _TRANSFER.search(text) if flags & _TRANSFER_ROW else None
         if match:
+            weigh_warning = virtual_box = recovery = None
             source, target = ('ea', 't3') if match[1].upper() == 'EA->T3' else ('t3', 't4')
             if source == 't3' and slots['t3'] is None:
                 complete_ea()
@@ -239,7 +315,13 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
             slots['t5'] = technical(match[1]) or slots['t4'] or new(line)
             slots['t4'] = None
 
-        match = _CB2_SOURCE.search(text) if flags & _CAMERA else None
+        match, launch, request, raw_camera, history, refusal_match, result_match, id_b_match = matches
+        if launch:
+            recovery = None
+            if (match and virtual_box and match[1].rstrip(')') == virtual_box['reference']
+                    and abs(state.timestamp - virtual_box['time']) <= 120):
+                recovery = dict(virtual_box, cb2_launch_line=line)
+            virtual_box = None
         if match and slots['t3'] is None:
             # La ligne relie explicitement la lecture CB2 a la reference CB1.
             cycle = technical(match[1])
@@ -258,9 +340,7 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
             cycle=slots['t3'].root()
             cycle.dp_attempts.append(dp_proof(line,state,barcode=match[1],reader='CB2'))
 
-        request=_PHOTO_REQUEST.search(text) if flags & _CAMERA else None
         if request:raw_pending['CB'+request[1]]={'time':state.timestamp,'codes':[]}
-        raw_camera=_RAW_CAMERA.search(text) if flags & _CAMERA else None
         if raw_camera or ('DataArrival[' in text and 'R<Soh>' in text):
             for camera,code in _RAW_RECORD.findall(text):
                 reader=('CB'+raw_camera[1] if raw_camera else
@@ -269,9 +349,8 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
                 if pending and 0<=state.timestamp-pending['time']<=120 and len(pending['codes'])<10:
                     pending['codes'].append(dp_proof(line,state,reader=reader,code=code[:256]))
 
-        match = _HIST.search(text) if flags & _CAMERA else None
-        if match:
-            reader = 'CB' + match[1]
+        if history:
+            reader = 'CB' + history[1]
             slot = 'ea' if reader == 'CB1' else 't3'
             if reader == 'CB2' and slots['t3'] is None:
                 complete_ea()
@@ -282,9 +361,14 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
                 previous = cycle
                 cycle = slots[slot] = new(line)
                 attempts[cycle] = previous
-            code_count = int(match[2])
+            code_count = int(history[2])
             cycle.codes.setdefault(reader, []).append(code_count)
             cycle.reader_last_lines[reader] = line
+            if reader == 'CB2' and recovery is not None:
+                if code_count == 0 and abs(state.timestamp - recovery['time']) <= 120:
+                    recovery['cb2_hist_line'] = line
+                else:
+                    recovery = None
             if code_count:
                 cycle.reader_success_lines[reader] = line
                 cycle.reader_first_success_lines.setdefault(reader, line)
@@ -292,7 +376,7 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
             if pending and 0<=state.timestamp-pending['time']<=120:
                 cycle.raw_codes.extend(pending['codes'][:max(0,10-len(cycle.raw_codes))])
 
-        match = (_NON_ALPHATISABLE.search(text) or _REFUSED.search(text)) if flags & _CAMERA else None
+        match = refusal_match
         if match:
             reader = 'CB' + match[1]
             cycle = current('ea' if reader == 'CB1' else 't3', line)
@@ -301,7 +385,7 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
                 reason='non_alphatisable' if match.re is _NON_ALPHATISABLE else 'absent',
                 reason_detail=match[3] if match.re is _NON_ALPHATISABLE else ''))
 
-        match = _RESULT.search(text) if flags & _CAMERA else None
+        match = result_match
         if match:
             reader, ref = 'CB' + match[1], match[2]
             slot = 'ea' if reader == 'CB1' else 't3'
@@ -322,12 +406,17 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
             if unknown_reference(ref):
                 aliases[ref] = cycle
                 cycle.unknown_readers.add(reader)
+            if reader == 'CB2' and recovery is not None:
+                if (ref == recovery['reference'] and recovery.get('cb2_hist_line') == cycle.reader_last_lines.get(reader)
+                        and 'cb2_hist_line' in recovery and abs(state.timestamp - recovery['time']) <= 120):
+                    cycle.t3_recoveries.append(dict(recovery, cb2_result_line=line))
+                recovery = None
             for refusal in cycle.refusals:
                 if refusal['reader'] == reader and not refusal['technical_reference']:
                     refusal.update(technical_reference=ref, reference_line=line)
             slots[slot] = cycle
 
-        match = _ID_B.search(text) if flags & _CAMERA else None
+        match = id_b_match
         if match:
             if slots['t3'] is None:
                 complete_ea()
@@ -368,6 +457,7 @@ def identification_cycles(line_states, *, dp_output=None, progress_cb=None, came
             cycle.reference = ref
             cycle.id_alpha = id_a
             cycle.creation = (line, ref, state.timestamp, state.timestamp_str, name)
+            cycle.cb2_hist_at_creation = cycle.reader_last_lines.get('CB2', 0)
             if id_a:
                 by_a[id_a] = cycle
             slots['t5'] = cycle

@@ -8,6 +8,7 @@ from dataclasses import fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 import operator
+import os
 import pickle
 import time
 
@@ -27,6 +28,7 @@ from Models.robot_drain import analyze_robot_boxes, attach_robot_box_metrics, me
 from Models.c5_analysis import merge_c5_metrics, c5_metric_text, c5_is_critical
 from Models.trace_observations import OBSERVATION_CODES
 from Models.diagnostic_summary import normalize_summary_incidents
+from Models.occurrence_order import recent_proofs
 from Models.trace_calendar import TraceLines
 from Models.health_radar import merge_health_observations
 from Models.segment_collector import SegmentCollector
@@ -104,6 +106,7 @@ def _copy_sources(sources, raw_path):
         for index, source in enumerate(sources):
             line_count = 0
             with open(source['filepath'], 'rb') as raw:
+                stat = os.fstat(raw.fileno())
                 for text in raw:
                     # Une fin de fichier sans retour ne doit pas fusionner deux lignes.
                     output.write(text if text.endswith(b'\n') else text.rstrip(b'\r') + b'\n')
@@ -112,6 +115,7 @@ def _copy_sources(sources, raw_path):
                              'name': source.get('name') or Path(source['filepath']).name,
                              'segment': index, 'first_line': line_offset + 1,
                              'last_line': line_offset + line_count, 'line_offset': line_offset,
+                             'source_stat': (stat.st_size, stat.st_mtime_ns),
                              'raw_line_count': line_count, 'identity': source.get('identity', {})})
             line_offset += line_count
     return metadata
@@ -212,6 +216,8 @@ def _group_period(metadata):
 def _measurement_union(analyses):
     samples, finals = [], []
     excluded = Counter()
+    excluded_examples = {}
+    technical_families = {}
     cycles = serial = 0
     for analysis in analyses:
         sample_ids = set()
@@ -223,16 +229,49 @@ def _measurement_union(analyses):
         samples.extend(analysis['samples'])
         finals.extend(analysis['finals'])
         excluded.update(analysis['summary']['excluded'])
+        for reason, proofs in analysis.get('excluded_examples', {}).items():
+            excluded_examples[reason] = recent_proofs(excluded_examples.get(reason, []) + proofs, 10)
+        for label, family in analysis.get('technical_exclusion_families', {}).items():
+            target = technical_families.setdefault(label, dict(count=0, examples=[]))
+            target['count'] += family['count']
+            target['examples'] = recent_proofs(target['examples'] + family['examples'], 10)
         cycles += analysis['summary']['cycle_count']
     comparable = [row for row in finals if row['code'] != 'ORIENTATION']
     summary, products = _analyze_comparable(comparable, excluded)
     summary['cycle_count'] = cycles
     return {'summary': summary, 'samples': samples, 'finals': finals,
+            'technical_exclusion_families': technical_families,
+            **({'excluded_examples': excluded_examples} if excluded_examples else {}),
+            **({'excluded_cycles': analyses[0]['excluded_cycles']}
+               if len(analyses) == 1 and 'excluded_cycles' in analyses[0] else {}),
+            **({'robot_measurements': analyses[0]['robot_measurements']}
+               if len(analyses) == 1 and 'robot_measurements' in analyses[0] else {}),
             'references': build_reference_lists(comparable, products, summary),
             'orientation_references': build_orientation_lists(finals)}
 
 
 def _merge_camera(target, source):
+    left, right = target.get('good_boxes'), source.get('good_boxes')
+    target['good_boxes'] = ({'version': left['version'], 'count': left['count'] + right['count'],
+                             'total': left['total'] + right['total']}
+                            if left and right and left['version'] == right['version']
+                            and left['version'] in (1, 2, 3) else None)
+    left, right = target.get('robot_pick_breakdown'), source.get('robot_pick_breakdown')
+    target['robot_pick_breakdown'] = (
+        {'version': 1, **{key: dict(Counter(left[key]) + Counter(right[key]))
+                          for key in ('confirmed', 'unconfirmed')}}
+        if left and right and left['version'] == right['version'] == 1 else None)
+    if target['robot_pick_breakdown'] and ('turntable_corrected' in left or 'turntable_corrected' in right):
+        target['robot_pick_breakdown']['turntable_corrected'] = (
+            left.get('turntable_corrected', 0) + right.get('turntable_corrected', 0))
+    left, right = target.pop('robot_pick_evidence', {}), source.get('robot_pick_evidence', {})
+    if target['robot_pick_breakdown'] and (left or right):
+        evidence = {}
+        for key in left.keys() | right.keys():
+            before, after = left.get(key, {}), right.get(key, {})
+            evidence[key] = {reason: recent_proofs(before.get(reason, []) + after.get(reason, []), 10)
+                             for reason in before.keys() | after.keys()}
+        target['robot_pick_evidence'] = evidence
     left, right = target.get('decoding_distribution', {}), source.get('decoding_distribution', {})
     if left.get('available') and right.get('available') and left.get('version') == right.get('version') == 1:
         target['decoding_distribution'] = {'version': 1, 'available': True, **{
@@ -257,6 +296,32 @@ def _merge_camera(target, source):
         target['success_by_reader'][reader] = dict(counts)
     for key in ('created_unknown', 'hist_samples', 'cycles'):
         target[key].extend(source[key])
+
+
+def _combine_c4_transfers(incidents, dated_t2_times):
+    combined = []
+    for belt, code in diagnostic_model.C4_TRANSFER_ERRORS:
+        rows = sorted((row for row in incidents if (row.belt, row.code) == (belt, code)),
+                      key=lambda row: row.first_line)
+        if not rows:
+            continue
+        first, last = rows[0], rows[-1]
+        count = sum(row.count for row in rows)
+        if belt == 'T2':
+            maximum = max(diagnostic_model.max_transfers_24h(dated_t2_times),
+                          max(row.metrics.get('max_24h_count', 0) for row in rows))
+            metrics = {'max_24h_count': maximum}
+            severity = diagnostic_model.t2_c4_error_severity(metrics)
+        else:
+            recoveries = [row.metrics['last_recovery'] for row in rows if row.metrics.get('last_recovery')]
+            metrics = {'confirmed_recovery_count': sum(row.metrics.get('confirmed_recovery_count', 0) for row in rows),
+                       'last_recovery': max(recoveries, key=lambda proof: proof['line'], default=None)}
+            severity = first.severity
+        combined.append(replace(first, count=count, severity=severity, metrics=metrics,
+                                last_line=last.last_line, end_time=last.end_time, end_time_str=last.end_time_str,
+                                event_lines=[line for row in rows for line in row.event_lines],
+                                summary=diagnostic_model.c4_transfer_summary(belt, count, metrics)))
+    return combined
 
 
 def _reset_observations(line_states, origin):
@@ -361,6 +426,9 @@ def _combine_observations(incidents):
         severity='warning' if metrics['confirmed_count'] else 'info'
         count=metrics['confirmed_count'] or metrics['recovered_count']
         rule='dp_missing'
+    elif code == 'TURNTABLE_COMMAND':
+        severity = 'warning' if metrics.get('refused_count') else 'info'
+        count, rule = metrics['episode_count'], 'turntable_command'
     else:
         severity,count,rule='warning',metrics['episode_count'],'camera_code_mode'
     return diagnostic_model._observation_incident(code,first.title,first.belt,severity,count,metrics,rule)
@@ -425,8 +493,14 @@ def analyze_segment(store_dir, segment, origin, index, total, name='', progress_
         resets = _reset_observations(line_states, origin)
         drains = [(line, frame.timestamp, frame.timestamp_str) for line, text, frame in line_states
                   if diagnostic_model._TRACE_T5_DEM_VIDAGE.search(text)]
+        t2_lines = {line for row in analyses if (row.belt, row.code) == ('T2', '-88') for line in row.event_lines}
+        t2_times = []
+        if total > 1 and segment.get('start') and t2_lines:
+            times = {event.line_num: event.timestamp for event in events if event.line_num in t2_lines}
+            times.update((line, state.timestamp) for line, _, state in line_states if line in t2_lines)
+            t2_times = list(times.values())
         return dict(events=events, incidents=analyses, references=rows, analysis=analysis,
-                    camera=stats, resets=resets, drains=drains, boxes=robot_analysis, timings=timings,
+                    camera=stats, resets=resets, drains=drains, boxes=robot_analysis, timings=timings, t2_times=t2_times,
                     health_observations=collector.health.finish(analyses, line_states, origin, robot_analysis))
 
 
@@ -532,7 +606,7 @@ def analyze_group(sources, session_dir, progress_cb=None, *, timings=None, paral
     tick = time.perf_counter()
     count = write_frame_store_iter(_group_frames(sources, metadata, origin, progress_cb,
                                                 progress_detail=progress_detail),
-                                   store_dir, source_metadata=metadata)
+                                   store_dir, source_metadata=metadata, track_navigation=True)
     timings['regroupement'] = time.perf_counter() - tick
     period = _group_period(metadata)
     all_events, incidents, references, measurements, resets = [], [], [], [], []
@@ -540,6 +614,7 @@ def analyze_group(sources, session_dir, progress_cb=None, *, timings=None, paral
     drains = []
     box_analyses = []
     health_observations = []
+    dated_t2_times = []
     with FrameStore(store_dir) as frames:
         for result in _segment_results(store_dir, metadata, origin, progress_cb, parallel,
                                        progress_detail=progress_detail, resource_policy=resource_policy):
@@ -555,13 +630,16 @@ def analyze_group(sources, session_dir, progress_cb=None, *, timings=None, paral
             resets.extend(result['resets'])
             drains.extend(result['drains'])
             box_analyses.append(result['boxes'])
+            dated_t2_times.extend(result['t2_times'])
             health_observations.append(result.get('health_observations', {}))
         analysis = _measurement_union(measurements)
         camera = camera or diagnostic_model._camera_stats([])
         camera['trace'] = period
         report = diagnostic_model.camera_report_stats(frames, stats=camera)
         if len(sources) > 1:
-            motors = diagnostic_model._build_motor_error_incidents(all_events)
+            motors = [row for row in diagnostic_model._build_motor_error_incidents(all_events)
+                      if (row.belt, row.code) not in diagnostic_model.C4_TRANSFER_ERRORS]
+            motors.extend(_combine_c4_transfers(incidents, dated_t2_times))
             motor_keys = {(row.belt, row.code) for row in motors}
             retained = [row for row in incidents if row.code not in _CAMERA_CODES | _DIMENSION_CODES | OBSERVATION_CODES |
                         {'ALPHA_CARD_RESET', 'DemVidageComplet', 'C2_SIGNAL_ANOMALY', 'C3_SIGNAL_ANOMALY', 'C5_SIGNAL_ANOMALY'}

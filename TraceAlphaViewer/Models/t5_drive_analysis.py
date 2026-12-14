@@ -1,5 +1,7 @@
 """Chaînes T4/T5 non mesurées compatibles avec un défaut d'entraînement."""
 import re
+from collections import deque
+from functools import lru_cache
 
 from Models.trace_calendar import observation_clock
 
@@ -12,6 +14,28 @@ _WIDTH = re.compile(r'largeur lue sur T5\s*<\s*2\s*mm.*?C9=([01])', re.I)
 _MEASURE = re.compile(r'MAJ \(APRES-MESURE-LARG\).*?IdA:(\d+).*?nvlle lxH:(-?\d+)x(-?\d+)', re.I)
 _REMOVE = re.compile(r'(?:supp\. de T5 la boite Id:|Suppr\. la boite IdA:|IdBdD:|-suppression de la boite ID:)(\d+)', re.I)
 _RESTART = re.compile(r'version logiciel VBalpha:', re.I)
+_OTHER_ID = re.compile(r'IdT5:(\d+)', re.I)
+_MAX_ACTIVE_GAP = 120
+_CRITICAL_WINDOW = 7200
+_CRITICAL_COUNT = 5
+
+def _drive_facts(text):
+    lower = text.lower()
+    restart = ('version logiciel vbalpha:' in lower or
+               (not text.isascii() and _RESTART.search(text)))
+    measure = ('transfert t3->t4 termin' in lower or 'la boite est rendu (physiquement) sur t5' in lower
+               or '=> longueur boite' in lower or 'maj (apres-mesure-larg)' in lower)
+    activity = (measure or 'boite-load' in lower or 't2: une boite est charg' in lower
+                or 'transfert (ea->t3) est termine' in lower or 'omega:t5-del-pack@ok@' in lower)
+    cycle = (measure or 'demande le transfert de t3->t4' in lower or 't4 vers t5' in lower
+             or 'bdd:' in lower or 'ajoutbtt5' in lower or 'pas de boite sous le laser t5' in lower
+             or 'largeur lue sur t5' in lower or 'alpha:t5-list-pack' in lower or 'supp.' in lower
+             or 'suppr.' in lower or 'suppression de la boite' in lower)
+    return lower, bool(restart), activity, cycle
+
+
+def drive_severity(maximum):
+    return 'error' if maximum >= _CRITICAL_COUNT else 'warning'
 
 
 def analyze_t5_drive(lines, origin=None):
@@ -20,6 +44,20 @@ def analyze_t5_drive(lines, origin=None):
     pending = summary = transfer = active = None
     cycles, result = {}, []
     previous = None
+    last_activity = None
+    active_seconds = maximum = 0
+    faults = deque()
+    facts = lru_cache(maxsize=2048)(_drive_facts)
+
+    def note_activity(time):
+        nonlocal last_activity, active_seconds
+        if last_activity is None or time < last_activity:
+            last_activity = time if last_activity is None else last_activity
+            return
+        gap = time - last_activity
+        if gap <= _MAX_ACTIVE_GAP:
+            active_seconds += gap
+        last_activity = time
 
     def proof(line, text, state, time, label):
         stamp = re.search(r'\d+\|\d{2}:\d{2}:\d{2}(?:\.\d+)?', text)
@@ -28,18 +66,20 @@ def analyze_t5_drive(lines, origin=None):
                 'label': label, 'detail': text.strip()}
 
     for (line, text, state), time in zip(lines, clock.values(lines)):
-        lower = text.lower()
-        restart = ('version logiciel vbalpha:' in lower or
-                   (not text.isascii() and _RESTART.search(text)))
-        if (previous is not None and (time - previous > 120 or time < previous - 2)) or restart:
+        lower, restart, activity, cycle = facts(text)
+        backwards = previous is not None and time < previous - 2
+        if restart or backwards:
+            last_activity = None
+            active_seconds = 0
+            faults.clear()
+        if restart or backwards or (previous is not None and time - previous > _MAX_ACTIVE_GAP):
             pending = summary = transfer = active = None
             cycles.clear()
         previous = time
+        if activity:
+            note_activity(time)
         # Les ruptures temporelles restent traitees meme sans fait T4/T5.
-        if text.isascii() and not ('t3->t4' in lower or 't5' in lower or
-                '=> longueur boite' in lower or 'maj (apres-mesure-larg)' in lower or
-                'bdd:' in lower or 'supp.' in lower or
-                'suppr.' in lower or 'suppression de la boite' in lower):
+        if not cycle:
             continue
         if 'demande le transfert de t3->t4' in lower:
             pending = None
@@ -102,10 +142,10 @@ def analyze_t5_drive(lines, origin=None):
                         del cycles[ida]
                         if active == ida:
                             active = None
-        match = _REMOVE.search(text) if any(token in lower for token in ('supp.', 'suppr.', 'suppression de la boite')) else None
+        match = _REMOVE.search(text) if ('supp.' in lower or 'suppr.' in lower or 'suppression de la boite' in lower) else None
         if match:
             ida = int(match[1])
-            other_id = re.search(r'IdT5:(\d+)', text, re.I)
+            other_id = _OTHER_ID.search(text)
             if other_id and int(other_id[1]) != ida:
                 cycles.pop(ida, None)
                 if active == ida:
@@ -116,6 +156,13 @@ def analyze_t5_drive(lines, origin=None):
                 active = None
             if row and all(row[key] for key in ('length', 'transfer', 'link', 'height', 'width')):
                 if row['length']['length_mm'] > 0 and (not row['t4'] or row['t4']['t4c_mm'] > 0):
+                    note_activity(time)
+                    while faults and active_seconds - faults[0] > _CRITICAL_WINDOW + 1e-6:
+                        faults.popleft()
+                    faults.append(active_seconds)
+                    maximum = max(maximum, len(faults))
                     row['removed'] = proof(line, text, state, time, 'Suppression informatique')
                     result.append(row)
+    for row in result:
+        row['max_2h_active_count'] = maximum
     return result

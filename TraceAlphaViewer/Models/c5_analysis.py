@@ -1,8 +1,9 @@
 """Instabilite C5 et cycles non mesures, sans modifier les populations camera."""
 from __future__ import annotations
 
+from array import array
 from collections import deque
-from functools import lru_cache
+from functools import lru_cache, partial
 import re
 
 from Models.trace_calendar import observation_clock, TimedObservation
@@ -31,10 +32,50 @@ _INITIALIZE = re.compile(r'InitMachine: demande initialisation de (T[34])\b|Send
 _EJECTION = re.compile(r'tEA-T3: Demande .jection', re.I)
 _LOOKUP = re.compile(r'Rech\. infos existantes BdD pour (\S+)', re.I)
 _PRODUCT_INFO = re.compile(r'^\s*(?:\d+\|\d{2}:\d{2}:\d{2}\.\d+\s+)?-->\s+(.+?)\s+\d+x\d+x\d+\b')
-_SIGNAL_TOKENS = ('version logiciel', 'ea->t3', 'tea-t3:')
-_BLOCKED_TOKENS = ('version logiciel', 'tea-t3:', 'ea->t3', 'tt3/t4:', 't3->t4', 'idcb2:',
-                   'initmachine:', 'sendcde:', 'rech. infos existantes bdd pour', '-->')
-_CYCLE_TOKENS = ('version logiciel', 't3->t4', 'c6', 'bdd:', 'ajoutbtt5', 'maj', 'suppr.', 'boite virtuelle sur t3')
+
+_NO_SIGNAL, _RESTART_SIGNAL, _TRANSFER_SIGNAL = 2, 3, 4
+_CYCLE_UNUSED, _CYCLE_PULSE, _CYCLE_CONTEXT = 0, 1, 2
+
+
+def _c5_signal(text, lower, unicode_case):
+    if ('version logiciel' in lower or unicode_case) and _RESTART.search(text):
+        return _RESTART_SIGNAL
+    if ('ea->t3' in lower or unicode_case) and _PROGRESS.search(text):
+        return _TRANSFER_SIGNAL
+    match = _C5.search(text) if 'tEA-T3:' in text and 'C5:' in text else None
+    return int(match[1]) if match else _NO_SIGNAL
+
+
+def _c5_candidates(text, *, with_blocks):
+    lower = text.lower()
+    # Les autres accents ne remplacent aucune lettre ASCII dans les motifs re.I.
+    unicode_case = not text.isascii() and (
+        '\u0130' in text or '\u0131' in text or '\u017f' in text or '\u212a' in text)
+    common = unicode_case or 'version logiciel' in lower
+    ea_done = 'le transfert (ea->t3) est termin' in lower
+    ea_row = 'tea-t3:' in lower
+    ea = common or ea_done or ea_row
+    t4 = 't3->t4' in lower
+    cycle_context = (common or t4 or ('bdd:' in lower and 'ation de la boite' in lower)
+                     or 'pas de boite mesure sur c6' in lower or 'ajoutbtt5' in lower or 'maj' in lower
+                     or 'suppr.' in lower or 'boite virtuelle sur t3' in lower)
+    cycle = _CYCLE_CONTEXT if cycle_context else _CYCLE_PULSE if 'C6:1' in text else _CYCLE_UNUSED
+    signal = _c5_signal(text, lower, unicode_case) if ea else _NO_SIGNAL
+    if not with_blocks:
+        return signal, False, cycle, False
+    transfer_state = 'tt3/t4:' in lower
+    transfer_marker = transfer_state and ('demande le transfert de t3->t4' in lower
+                                          or 'transfert t3->t4 termin' in lower)
+    reader = 'idcb2:' in lower and ('nboite' in lower or ('R' in text and 'f:' in text))
+    block_context = (common or ea_done or (ea_row and 'demande' in lower and 'jection' in lower)
+                     or transfer_marker or reader or 'rech. infos existantes bdd pour' in lower
+                     or ('-->' in text and _PRODUCT_INFO.search(text) is not None))
+    # Un état T4 ordinaire sert seulement à fermer un blocage en cours.
+    can_start_block = block_context or 'ERREUR-TRSF-T3-T4' in text or 'et4:-47' in lower
+    initialization = ('initmachine: demande initialisation de' in lower
+                      or ('sendcde:' in lower and ('t3i' in lower or 't4i' in lower)))
+    block = can_start_block or transfer_state or initialization
+    return signal, block, cycle, can_start_block
 
 
 def c5_is_critical(metrics):
@@ -47,10 +88,10 @@ def _blocked_transfers(observations, signal_episodes):
     request = identity = product = arrival = ejection = lookup = None
     context = 0
     previous_line = -1
-    last_initialization = None
+    last_initialization = last_error = None
 
     def close(reason, boundary=None, recovered=False):
-        nonlocal active, last_initialization
+        nonlocal active, last_initialization, last_error
         if active is None:
             return
         duration = max(0, active['end_time'] - active['start_time'])
@@ -58,16 +99,17 @@ def _blocked_transfers(observations, signal_episodes):
             start <= active['refusal_time'] <= end for start, end in episode.get('instability_windows', []))
             for episode in signal_episodes) if active['refusal_time'] is not None else False
         if duration >= 120 or unstable:
-            active.update(duration_seconds=duration, instability_confirmed=unstable,
+            active.update(end_time_str=last_error['time_str'],
+                          duration_seconds=duration, instability_confirmed=unstable,
                           end_reason=reason, recovered=recovered)
             if boundary:
                 active['sources']['reprise confirmee' if recovered else 'fin du contexte'] = boundary['line']
             active['sources']['derniere erreur observee'] = active['last_line']
             blocks.append(active)
         active = None
-        last_initialization = None
+        last_initialization = last_error = None
 
-    for line, text, state, obs in observations():
+    for line, text, state, obs in observations(lambda: active is not None):
         if line <= previous_line:
             continue
         previous_line = line
@@ -87,8 +129,8 @@ def _blocked_transfers(observations, signal_episodes):
         match = _LOOKUP.search(text) if 'rech.' in lower or unicode_case else None
         if match:
             lookup = dict(obs, barcode=match[1], name='')
-        match = _PRODUCT_INFO.search(text) if '-->' in text else None
-        if match and lookup and 0 <= obs['time'] - lookup['time'] <= 2:
+        if (lookup and '-->' in text and 0 <= obs['time'] - lookup['time'] <= 2
+                and (match := _PRODUCT_INFO.search(text))):
             lookup.update(name=match[1], source_line=line)
         if ('ea->t3' in lower or unicode_case) and _PROGRESS.search(text):
             # Un nouvel arrivant ne remplace pas l'identite du transfert deja bloque.
@@ -104,17 +146,18 @@ def _blocked_transfers(observations, signal_episodes):
         if match:
             identity = dict(obs, id_b=int(match[1]), product=product)
         transfer_line = 'tt3/t4:' in lower or unicode_case
-        match = _TRANSFER_REQUEST.search(text) if transfer_line else None
+        match = (_TRANSFER_REQUEST.search(text) if transfer_line and (
+            unicode_case or 'demande le transfert de t3->t4' in lower) else None)
         if match:
             request = dict(obs, reference=match[1], identity=identity, arrival=arrival)
             if active is not None:
                 active['sources'].setdefault('nouvelle demande sans reprise prouvee', line)
-        if transfer_line and _TRANSFER_DONE.search(text):
+        if transfer_line and (unicode_case or 'transfert t3->t4 termin' in lower) and _TRANSFER_DONE.search(text):
             close('Transfert T3→T4 explicitement terminé', obs, recovered=True)
             request = identity = product = arrival = None
             continue
         snapshot = _TRANSFER_STATE.search(text) if transfer_line else None
-        refused = _REFUSED.search(text) if transfer_line else None
+        refused = _REFUSED.search(text) if transfer_line and (unicode_case or 'et4:-47' in lower) else None
         in_error = bool(snapshot and snapshot[1].rstrip(',') == 'ERREUR-TRSF-T3-T4')
         if in_error or refused:
             if active is None:
@@ -142,7 +185,8 @@ def _blocked_transfers(observations, signal_episodes):
                     kind='blocked_transfer',
                     transitions=0, suspect_cycle_count=0, virtual_creation_count=0, incomplete_cycle_count=0,
                     cycles=[], virtual_creations=[])
-            active.update(last_line=line, end_time=obs['time'], end_time_str=obs['time_str'])
+            last_error = obs
+            active.update(last_line=line, end_time=obs['time'])
             if refused and active['refusal_time'] is None:
                 active['refusal_time'] = obs['time']
                 active['refusal_count'] = 1
@@ -203,88 +247,120 @@ def merge_c5_metrics(rows):
 
 def analyze_c5(line_states, trace_origin=None):
     clock = observation_clock(line_states, trace_origin)
+    times = clock.times if clock.times is not None else array('d', clock.values(line_states))
+    signal_rows, blocked_rows, cycle_rows = array('Q'), array('Q'), array('Q')
+    signal_values, cycle_kinds = bytearray(), bytearray()
+    previous_time, blocked_time = None, None
+    blocked_line = None
+    blocked_boundary = {}
+    # Seuls ces marqueurs peuvent ouvrir un blocage, quelle que soit la chronologie.
+    with_blocks = any('ERREUR-TRSF-T3-T4' in text or ('-47' in text and 'et4:-47' in text.lower())
+                      for _, text, _ in line_states)
+    candidates = lru_cache(maxsize=2048)(partial(_c5_candidates, with_blocks=with_blocks))
+    strictly_ordered = getattr(line_states, 'strictly_ordered', False)
+    # Indexer les faits ensemble. Les ruptures utilisent les lignes originales.
+    for index, (line, text, _) in enumerate(line_states):
+        seconds = times[index]
+        gap = previous_time is not None and seconds - previous_time > 120
+        previous_time = seconds
+        signal, is_blocked, cycle_kind, _ = candidates(text)
+        if gap or signal != _NO_SIGNAL:
+            signal_rows.append(index)
+            signal_values.append(signal)
+        if gap or cycle_kind != _CYCLE_UNUSED:
+            cycle_rows.append(index)
+            cycle_kinds.append(_CYCLE_CONTEXT if gap else cycle_kind)
+        if not with_blocks:
+            continue
+        if strictly_ordered:
+            if gap or is_blocked:
+                blocked_rows.append(index)
+        elif blocked_line is None or line > blocked_line:
+            if blocked_time is not None and seconds - blocked_time > 120:
+                blocked_boundary[index] = blocked_index
+                blocked_rows.append(index)
+            elif is_blocked:
+                blocked_rows.append(index)
+            blocked_index, blocked_line, blocked_time = index, line, seconds
 
-    @lru_cache(maxsize=2048)
-    def candidates(text):
-        lower = text.lower()
-        unicode_case = not text.isascii()
-        flags = tuple(unicode_case or any(token in lower for token in tokens)
-                      for tokens in (_SIGNAL_TOKENS, _BLOCKED_TOKENS, _CYCLE_TOKENS))
-        return lower, flags
+    def observe(index, boundary_index):
+        line, text, state = line_states[index]
+        obs = TimedObservation(clock, line, times[index], state.timestamp_str, text)
+        obs.lower = text.lower()
+        if boundary_index is not None:
+            old_line, old_text, old_state = line_states[boundary_index]
+            obs.previous = TimedObservation(clock, old_line, times[boundary_index], old_state.timestamp_str, old_text)
+        return line, text, state, obs
 
-    def observations(tokens, ordered=False):
-        kind = (_SIGNAL_TOKENS, _BLOCKED_TOKENS, _CYCLE_TOKENS).index(tokens)
-        previous_index = previous_time = previous_line = None
-        for index, ((line, text, state), seconds) in enumerate(zip(line_states, clock.values(line_states))):
-            if ordered and previous_line is not None and line <= previous_line:
+    def blocked_observations(block_open):
+        for index in blocked_rows:
+            if strictly_ordered:
+                boundary_index = index - 1 if index and times[index] - times[index - 1] > 120 else None
+            else:
+                boundary_index = blocked_boundary.get(index)
+            if boundary_index is None and not block_open() and not candidates(line_states[index][1])[3]:
                 continue
-            gap = previous_time is not None and seconds - previous_time > 120
-            lower, flags = candidates(text)
-            candidate = flags[kind]
-            boundary_index, boundary_time = previous_index, previous_time
-            previous_index, previous_time, previous_line = index, seconds, line
-            if not gap and not candidate:
-                continue
-            obs = TimedObservation(clock, line, seconds, state.timestamp_str, text)
-            obs.lower = lower
-            if gap:
-                old_line, old_text, old_state = line_states[boundary_index]
-                obs.previous = TimedObservation(clock, old_line, boundary_time, old_state.timestamp_str, old_text)
-            yield line, text, state, obs
+            yield observe(index, boundary_index)
 
     episodes, window = [], deque()
-    current = previous = last_change = None
+    current = previous_index = previous_value = last_change = None
     context = 0
 
-    def close(reason, boundary=None):
-        nonlocal current, previous, last_change
+    def signal_observation(index, value):
+        line, text, state = line_states[index]
+        proof = TimedObservation(clock, line, times[index], state.timestamp_str, text)
+        proof.value = value
+        return proof
+
+    def close(reason, boundary_index=None):
+        nonlocal current, previous_index, previous_value, last_change
         if current:
             current['end_reason'] = reason
-            if boundary:
-                current['boundary'] = boundary
+            current['last'] = signal_observation(previous_index, previous_value)
+            if boundary_index is not None:
+                current['boundary_line'] = line_states[boundary_index][0]
             episodes.append(current)
-        current = previous = last_change = None
+        current = previous_index = previous_value = last_change = None
         window.clear()
 
-    for line, text, state, obs in observations(_SIGNAL_TOKENS):
-        if obs.previous is not None:
-            close('Interruption des observations supérieure à deux minutes', obs.previous)
+    # Les relevés identiques ne créent une preuve qu'à la fermeture de l'épisode.
+    for index, value in zip(signal_rows, signal_values):
+        seconds = times[index]
+        if index and seconds - times[index - 1] > 120:
+            close('Interruption des observations supérieure à deux minutes', index - 1)
             context += 1
-        if _RESTART.search(text):
-            close('Redémarrage logiciel', obs)
+        if value == _RESTART_SIGNAL:
+            close('Redémarrage logiciel', index)
             context += 1
             continue
-        if _PROGRESS.search(text):
-            close('Transfert EA→T3 confirmé ; état de C5 à contrôler', obs)
+        if value == _TRANSFER_SIGNAL:
+            close('Transfert EA→T3 confirmé ; état de C5 à contrôler', index)
             continue
-        match = _C5.search(text)
-        if not match:
+        if value == _NO_SIGNAL:
             continue
-        if current and last_change and obs['time'] - last_change['time'] >= 300:
-            close('Cinq minutes observées sans bascule ; réparation non attestée', obs)
-        obs.value = int(match[1])
-        if previous and previous['value'] != obs['value']:
-            window.append((previous, obs))
-            last_change = obs
-            while window and obs['time'] - window[0][1]['time'] > 300 + 1e-6:
+        if current and last_change is not None and seconds - last_change >= 300:
+            close('Cinq minutes observées sans bascule ; réparation non attestée', index)
+        if previous_index is not None and previous_value != value:
+            before, after = signal_observation(previous_index, previous_value), signal_observation(index, value)
+            window.append((before, after))
+            last_change = seconds
+            while window and seconds - window[0][1].time > 300 + 1e-6:
                 window.popleft()
             if current:
                 current['transitions'] += 1
             elif len(window) >= 10:
-                current = {'first': window[0][0], 'last': obs, 'context': context,
+                current = {'first': window[0][0], 'context': context,
                            'transitions': len(window), 'alternations': list(window)[:2], 'instability_windows': []}
             if current and len(window) >= 10:
                 spans = current['instability_windows']
-                start, end = obs['time'] - 120, obs['time'] + 120
+                start, end = seconds - 120, seconds + 120
                 if spans and start <= spans[-1][1]:
                     spans[-1][1] = end
                 else:
                     spans.append([start, end])
-        previous = obs
-        if current:
-            current['last'] = obs
+        previous_index, previous_value = index, value
     close('Fin de trace ; résolution non observée')
-    blocked = _blocked_transfers(lambda: observations(_BLOCKED_TOKENS, ordered=True), episodes)
+    blocked = _blocked_transfers(blocked_observations, episodes) if with_blocks else []
     if not episodes and not blocked:
         return None
 
@@ -294,7 +370,16 @@ def analyze_c5(line_states, trace_origin=None):
     creation = reason = t4_cycle = None
     last_created_id = 0
     context = 0
-    for line, text, state, obs in observations(_CYCLE_TOKENS):
+    pulse_key = 'impulsion C6 observée'
+    for index, kind in zip(cycle_rows, cycle_kinds):
+        if kind == _CYCLE_PULSE:
+            if t4_cycle and not t4_cycle['id_alpha'] and pulse_key not in t4_cycle['sources']:
+                line, text, _ = line_states[index]
+                if _C6.search(text):
+                    t4_cycle['sources'][pulse_key] = line
+            continue
+        boundary_index = index - 1 if index and times[index] - times[index - 1] > 120 else None
+        line, text, state, obs = observe(index, boundary_index)
         if obs.previous is not None:
             by_idb.clear()
             by_ida.clear()
@@ -303,16 +388,18 @@ def analyze_c5(line_states, trace_origin=None):
             context += 1
         if not _CYCLE_RELEVANT.search(text):
             continue
-        if _RESTART.search(text):
+        lower = obs.lower
+        unicode_case = not text.isascii()
+        if ('version logiciel' in lower or unicode_case) and _RESTART.search(text):
             by_idb.clear()
             by_ida.clear()
             creation = reason = t4_cycle = None
             last_created_id = 0
             context += 1
-        match = _VIRTUAL.search(text)
+        match = _VIRTUAL.search(text) if 'boite virtuelle sur t3' in lower or unicode_case else None
         if match:
             virtuals.append(dict(obs, reference=match[1], weight=match[2], context=context))
-        match = _FINISH.search(text)
+        match = _FINISH.search(text) if 't3->t4' in lower else None
         if match:
             id_b = int(match[2])
             old_cycle = by_idb.get(id_b)
@@ -325,15 +412,16 @@ def analyze_c5(line_states, trace_origin=None):
                             sources={'transfert T3→T4': line})
             by_idb[id_b] = t4_cycle
             cycles.append(t4_cycle)
-        match = _NO_C6.search(text)
+        match = _NO_C6.search(text) if 'c6' in lower and (
+            unicode_case or 'pas de boite mesure sur c6' in lower) else None
         if match:
             cycle = by_idb.get(int(match[1]))
             if cycle and obs['time'] - cycle['time'] <= 120:
                 cycle['missing_c6'] = True
                 cycle['sources']['absence signalée sur C6'] = line
-        if t4_cycle and not t4_cycle['id_alpha'] and _C6.search(text):
-            t4_cycle['sources'].setdefault('impulsion C6 observée', line)
-        match = _CREATE.search(text)
+        if t4_cycle and not t4_cycle['id_alpha'] and 'C6:1' in text and _C6.search(text):
+            t4_cycle['sources'].setdefault(pulse_key, line)
+        match = _CREATE.search(text) if 'bdd:' in lower else None
         if match:
             id_a = int(match[1])
             old_cycle = by_ida.pop(id_a, None)
@@ -341,7 +429,7 @@ def analyze_c5(line_states, trace_origin=None):
                 old_cycle['ambiguous'] = True
             creation = dict(obs, id_alpha=id_a)
             last_created_id = id_a
-        match = _ADD.search(text)
+        match = _ADD.search(text) if 'ajoutbtt5.' in lower else None
         if match:
             id_a, id_b = map(int, match.groups())
             cycle = by_idb.get(id_b)
@@ -357,12 +445,12 @@ def analyze_c5(line_states, trace_origin=None):
                     cycle['sources'].update({'création BdD': creation['line'], 'liaison IdA/IdB': line})
                     by_ida[id_a] = cycle
             creation = None
-        match = _MEASURE.search(text)
+        match = _MEASURE.search(text) if 'maj (' in lower else None
         if match and int(match[1]) in by_ida:
             by_ida[int(match[1])]['measured'] = True
-        if _DELETE_REASON.search(text):
+        if ('suppr.' in lower or unicode_case) and _DELETE_REASON.search(text):
             reason = dict(obs, id_alpha=creation['id_alpha'] if creation else last_created_id)
-        match = _DELETE.search(text)
+        match = _DELETE.search(text) if 'suppr.' in lower or unicode_case else None
         if match:
             id_a, id_t5 = map(int, match.groups())
             cycle = by_ida.pop(id_a, None)
@@ -387,7 +475,7 @@ def analyze_c5(line_states, trace_origin=None):
     examples = []
     for index, episode in enumerate(episodes, 1):
         first, last = episode['first'], episode['last']
-        boundary = episode.get('boundary')
+        boundary_line = episode.get('boundary_line')
         # Une borne de contexte n'est pas une preuve de reprise ni une boite du nouvel episode.
         selected = [cycle for cycle in cycles if cycle['context'] == episode['context']
                     and first['line'] <= cycle['line'] <= last['line'] and cycle['length'] == 0]
@@ -399,8 +487,8 @@ def analyze_c5(line_states, trace_origin=None):
         for number, (before, after) in enumerate(episode['alternations'], 1):
             sources[f'bascule {number} avant'] = before['line']
             sources[f'bascule {number} après'] = after['line']
-        if boundary:
-            sources['fin du contexte'] = boundary['line']
+        if boundary_line is not None:
+            sources['fin du contexte'] = boundary_line
         detail = (f"Épisode {index} du {first['time_str']} au {last['time_str']} : "
                   f"{episode['transitions']} bascule(s) C5, {complete} boîte(s) fantôme(s) probable(s), "
                   f"{len(virtual)} création(s) virtuelle(s) explicite(s), {incomplete} association(s) incomplète(s). "
@@ -429,9 +517,7 @@ def analyze_c5(line_states, trace_origin=None):
                            'sources': {'création virtuelle': virtual_box['line']}, 'episode': index})
         for proof in proofs:
             proof['display_time_str'] = proof['time_str']
-        # Les creations virtuelles restent accessibles meme si de nombreux cycles precedent.
-        examples.extend((proofs[:1] + proofs[-len(virtual):] + proofs[1:-len(virtual)]
-                         if virtual else proofs)[:10])
+        examples.extend(sorted(proofs, key=lambda row: row['line'], reverse=True)[:10])
     offset = len(metrics['episodes'])
     for index, block in enumerate(blocked, offset + 1):
         metrics['episodes'].append(block)

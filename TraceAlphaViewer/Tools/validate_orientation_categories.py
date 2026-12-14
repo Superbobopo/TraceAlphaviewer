@@ -106,7 +106,9 @@ class OrientationCategoryTests(unittest.TestCase):
         import pypdfium2 as pdfium
         from Models.report_bridge import ReportBridge
         from Models.measurement_navigation import measurement_box_in_frame
-        frames=category_frames();incidents=build_diagnostics(frames,[])
+        frames=category_frames()
+        frames[2].boxes_on_T5[0].barcode = 'ALPHA-INC-FICTIF[Dinh]'
+        incidents=build_diagnostics(frames,[])
         period=trace_period(datetime(2026,2,13,9),datetime(2026,2,13,9)+timedelta(seconds=frames[-1].timestamp))
         output=ROOT/'build'/'orientation-category-validation';output.mkdir(parents=True,exist_ok=True)
         report=write_diagnostic_report(incidents,output,frames,source_name='DONNEES FICTIVES',trace_period=period)
@@ -141,7 +143,8 @@ class OrientationCategoryTests(unittest.TestCase):
                     self.assertTrue(flat.evaluate('node=>node.open'))
                     self.assertIn('3/10',flat.inner_text())
                     self.assertEqual(flat.locator('.orientation-proofs>.sample').count(),3)
-                    if local:self.assertEqual(measurement_box_in_frame(frames[0],received[0]['sample']).id_alpha,100)
+                    self.assertNotIn('[Dinh]', flat.inner_text())
+                    if local:self.assertEqual(measurement_box_in_frame(frames[2],received[0]['sample']).id_alpha,102)
                     flat.get_by_role('button',name='Retour aux références').click()
                     self.assertEqual(flat.locator('tbody tr').count(),25)
                     flat.get_by_role('button',name='Suivants',exact=True).click()
@@ -157,7 +160,7 @@ class OrientationCategoryTests(unittest.TestCase):
                     edge.get_by_role('button',name='PARTAGE-FICTIF',exact=True).click()
                     if thread:thread.join(5)
                     self.assertIn('2/10',edge.inner_text())
-                    if local:self.assertEqual(measurement_box_in_frame(frames[3],received[0]['sample']).id_alpha,103)
+                    if local:self.assertEqual(measurement_box_in_frame(frames[4],received[0]['sample']).id_alpha,104)
                     page.locator('.orientations').screenshot(path=str(output/'categories.png'))
                     page.set_viewport_size({'width':390,'height':1000})
                     self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'))

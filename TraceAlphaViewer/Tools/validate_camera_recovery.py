@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / 'TraceAlphaViewer'))
 from Models.diagnostic import _camera_stats, _frame_line_states, camera_report_stats
 from Models.diagnostic_report import build_report_payload, write_diagnostic_report, build_diagnostic_report_html
 from Models.group_analysis import _merge_camera
-from Models.identification_analysis import IdentificationCycle
+from Models.identification_analysis import IdentificationCycle, unknown_t3_recovery
 from Tools.validate_reference_absent import cycle_lines, frames_for
 
 
@@ -23,6 +23,47 @@ def fixture():
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_virtual_recovery_is_only_attributed_with_complete_local_proof(self):
+        rows = cycle_lines(1)
+        reference = 'ALPHA-INC-A1'
+        warning = 'tEA-T3: le poids à vide de la balance est plus lourd que la dernière fois'
+        virtual = f'tEA-T3: ajout boite virtuelle sur T3 {reference} 26,7g'
+        launch = f"idCB2: Lance l'identification CB (essai1) (car idCB1.Ref:{reference}) ..."
+        start, end = rows[:2], rows[4:]
+        for status in ('N', 'Y', None):
+            with self.subTest(status=status):
+                config = [f'CubeStop:{status}'] if status else []
+                frames = frames_for(config + start + [warning, virtual, launch] + end)
+                stats = _camera_stats(_frame_line_states(frames))
+                self.assertEqual(len(stats['cycles']), 1)
+                proof = unknown_t3_recovery(stats['cycles'][0])
+                self.assertEqual((proof['reference'], proof['weight_delta_g'], proof['cube_stop']),
+                                 (reference, '26,7', status))
+                payload = build_report_payload([], frames)
+                self.assertEqual((payload['unknown']['count'], payload['unknown']['total']), (0, 1))
+                example, = payload['robot_pick_examples']['unconfirmed']['unknown_t3_recovery']
+                self.assertEqual(example['navigation_id'], f"source:{proof['line']}")
+                self.assertEqual(payload['camera']['reader_stats'][1]['zero_code_boxes'], 1)
+        for middle in ([virtual, launch], [warning, launch],
+                       [warning, virtual, launch.replace(reference, 'ALPHA-INC-A9')],
+                       [warning, virtual, 'version logiciel VBalpha: TEST', launch],
+                       [warning, virtual, 'tEA-T3: le transfert (EA->T3) est terminé', launch],
+                       [warning, virtual, launch, launch]):
+            with self.subTest(middle=middle):
+                stats = _camera_stats(_frame_line_states(frames_for(start + middle + end)))
+                self.assertFalse(any(unknown_t3_recovery(cycle) for cycle in stats['cycles']))
+        stats = _camera_stats(_frame_line_states(frames_for([warning, virtual])))
+        self.assertEqual(stats['cycles'], [])
+        later = [text.replace('ALPHA-INC-A2', reference) for text in cycle_lines(2)]
+        later.insert(3, 'tEA-T3: le transfert (EA->T3) est terminé')
+        first = start + [warning, virtual, launch] + end
+        stats = _camera_stats(_frame_line_states(frames_for(first + later)))
+        self.assertEqual([bool(unknown_t3_recovery(cycle)) for cycle in stats['cycles']], [True, False])
+        left = _camera_stats(_frame_line_states(frames_for(first[:4])))
+        right = _camera_stats(_frame_line_states(frames_for(first[4:])))
+        _merge_camera(left, right)
+        self.assertFalse(any(unknown_t3_recovery(cycle) for cycle in left['cycles']))
+
     def test_first_success_distribution_and_retries(self):
         rows = cycle_lines(1, known=True)
         frames = frames_for(rows[:3] * 4 + rows)
@@ -114,8 +155,9 @@ class RecoveryTests(unittest.TestCase):
             page.on('pageerror', lambda error: errors.append(str(error)))
             for index, path in enumerate((report, fallback)):
                 page.goto(path.as_uri())
-                self.assertIn('UNKNOWN finaux', page.locator('.unknown-counter').inner_text())
-                self.assertIn('passages', page.locator('.unknown-counter').get_attribute('aria-label'))
+                counter = page.get_by_label('UNKNOWN final après CB1 et CB2', exact=False)
+                self.assertIn('20,0 %', counter.inner_text())
+                self.assertIn('passages', page.locator('.counter-population').inner_text())
                 cards = page.locator('.camera-readers section')
                 self.assertEqual(cards.count(), 2)
                 self.assertIn('1 / 3 · 33,3 %', cards.nth(0).inner_text())
@@ -125,7 +167,7 @@ class RecoveryTests(unittest.TestCase):
                 for width in (1440, 1360, 390):
                     page.set_viewport_size({'width':width, 'height':1080})
                     self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'))
-                    self.assertLessEqual(page.locator('.unknown-counter').bounding_box()['height'], 61)
+                    self.assertLessEqual(page.locator('.box-counters').bounding_box()['height'], 140)
                 with page.expect_download() as downloaded:
                     page.get_by_role('button', name='Exporter PDF').click()
                 pdf = output/f'lecture-{index}.pdf'

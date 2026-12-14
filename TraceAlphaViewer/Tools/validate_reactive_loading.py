@@ -233,11 +233,45 @@ class WorkerTests(unittest.TestCase):
             from Tools.benchmark_loading import reference_with_health_observations
             report_frames = reference_with_health_observations(expected, diagnostics, read_trace_origin(path))
             self.assertEqual(report_frames.health_observations, store.health_observations)
-            wanted = build_report_payload(diagnostics, frames=report_frames, trace_period=store.trace_period)
             identity = read_source_identity(path)
+            from Models.omega_analysis import analyze_rangements
+            report_frames.source_metadata = store.source_metadata
+            outcomes = analyze_rangements([{'filepath': path, 'identity': identity}], include_alpha_only=False)
+            wanted = build_report_payload(diagnostics, frames=report_frames, trace_period=store.trace_period,
+                                          robot_outcomes=outcomes)
             self.assertEqual(store.source_metadata.get('identity'), identity)
             if identity:
                 wanted['source']['identity'] = identity
+            def samples_with_preview(value):
+                if isinstance(value, dict):
+                    if 'box_navigation' in value:
+                        yield value
+                    for child in value.values():
+                        yield from samples_with_preview(child)
+                elif isinstance(value, list):
+                    for child in value:
+                        yield from samples_with_preview(child)
+
+            navigation = store.read_box_navigation()
+            report_samples = list(samples_with_preview(actual))
+            self.assertTrue(report_samples)
+            for sample in report_samples:
+                preview = sample.pop('box_navigation')
+                self.assertEqual(preview['store'], store.box_navigation_id)
+                anchor = sample.get('display_frame_index', store.frame_index_for_line(sample['line']))
+                self.assertEqual(preview['anchor'], anchor)
+                self.assertLessEqual(preview['preview'], anchor)
+                self.assertEqual(preview['line'], sample.get('display_line') or sample['line'])
+                navigation_id = sample.get('navigation_id', '')
+                anchor_sample = ({'line': sample['line'], 'id_alpha': sample['id_alpha']}
+                                 if navigation_id.startswith('omega-example:') else sample)
+                self.assertEqual(preview, json.loads(json.dumps(navigation.for_sample(
+                    anchor_sample, store, box_example=navigation_id.startswith(
+                        ('robot-example:', 'omega-example:', 'alpha-estimate:', 'alpha-qualified:',
+                         'alpha-before-pick:'))))))
+                if navigation_id.startswith(('robot-example:', 'omega-example:', 'exclusion-example:',
+                                             'alpha-estimate:', 'alpha-qualified:', 'alpha-before-pick:')):
+                    sample['navigation_id'] = f"source:{sample['line']}"
             actual.pop('generated_at')
             wanted.pop('generated_at')
             self.assertEqual(actual, wanted)
@@ -374,7 +408,7 @@ class UiTests(unittest.TestCase):
         task = panel._filter_task
         panel._set_belt_filter('Tous')
         self.assertTrue(task.cancelled.is_set())
-        self.assertEqual(panel._visible_events, [])
+        self.assertFalse(panel._visible_events)
         panel._set_belt_filter('T3')
         self.pump(lambda: not panel.loading)
         view._close()
@@ -407,6 +441,8 @@ class UiTests(unittest.TestCase):
                     view = self.app.main_view
                     self.assertEqual(calls, [str(path)])
                     self.assertFalse(view._trace_panel._loading)
+                    self.assertEqual(view._slider.cget('to'), max(1, len(view._frames) - 1))
+                    self.assertEqual(view._trace_panel._loaded_filepath, str(path))
                     self.assertEqual(view._trace_panel._total_lines,
                                      len(path.read_text(encoding='latin-1').splitlines()))
                     view._close()

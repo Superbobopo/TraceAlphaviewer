@@ -14,6 +14,16 @@ une fois, pour le premier lecteur qui reussit. Les passages sans decodage sont
 exclus de ce total ; UNKNOWN final conserve le denominateur de tous les passages.
 Les anciens rapports demandent une regeneration de cette repartition.
 
+Le rapport distingue **Plusieurs codes lus sur CB1** (rejet explicite de références
+différentes avec résultat UNKNOWN) et **Disparition de C4** (perte de présence sans
+arrivée confirmée sur T3). Les tentatives successives restent séparées : une
+relecture ultérieure ne fournit pas la cause du premier essai. Les preuves sont
+datées et ouvrent leurs lignes sources. Ces observations ne s’ajoutent pas aux
+compteurs de boîtes ; une combinaison de codes acceptée n’est pas signalée comme
+un échec. La disparition ne prouve ni un retrait manuel ni un défaut de capteur.
+Relancer le viewer puis générer un nouveau rapport pour obtenir ces détails ;
+les anciens rapports restent lisibles et ne sont pas remplacés automatiquement.
+
 Les diagnostics Longueur, Largeur et Hauteur reprennent les memes boites hors
 tolerance que les cartes du rapport, y compris les defauts sur plusieurs axes.
 Une boite compte sur chaque axe concerne et une seule fois au bilan global.
@@ -110,6 +120,31 @@ Depuis la racine du depot :
 ```powershell
 python TraceAlphaViewer\Main.py
 ```
+
+Sous Windows, l'accueil accepte aussi le dépôt d'un fichier `.old` ou `.txt`.
+Un fichier local déposé s'ouvre à son emplacement actuel. Le bouton
+`Coller une trace ou une archive` et `Ctrl+V` importent une trace Alpha copiée dans l'Explorateur vers
+`trace alpha/<pharmacie>/<date d’import>/Recuperation_001` sur le Bureau Windows réel, puis ouvrent la copie complète.
+Le nom de pharmacie vient de l'identité cohérente des bases déclarées dans toute
+la trace ; sans identité fiable, le sous-dossier est `Pharmacie non identifiée`.
+Chaque nouvel import dans la même pharmacie le même jour reçoit le numéro
+suivant (`Recuperation_002`, etc.) et conserve les noms des fichiers.
+
+Le collage et le glisser-déposer acceptent également une archive ZIP ou RAR.
+Une seule trace Alpha s’ouvre directement. Plusieurs traces ouvrent le catalogue.
+Les traces Oméga de l’archive sont associées automatiquement, y compris dans
+d’autres sous-dossiers de la récupération. Une fois l’extraction complète, le
+lot Alpha et Oméga est conservé dans le dossier daté. L’archive originale reste en place.
+Le RAR utilise le lecteur Windows lorsqu’il est disponible. Pour livrer un lecteur
+avec l’EXE, définir `TRACE_ALPHA_LIBARCHIVE` avec le chemin absolu d’une version
+Windows autonome de libarchive nommée `archive.dll` avant la construction.
+
+Le collage accepte également les fichiers virtuels transmis par un fournisseur
+de presse-papiers, notamment pour une réception via TeamViewer lorsque son
+transfert de fichiers est disponible. Aucun chemin distant n'est supposé
+accessible localement. La réception reste réactive et signale les transferts
+indisponibles ou incomplets ; le texte brut et les sélections multiples sont refusés.
+La compatibilité avec une session TeamViewer réelle reste à valider.
 
 ### Acceleration locale des calculs
 
@@ -254,7 +289,7 @@ en cours, il indique l'attente avant ouverture. Fermer la vue annule les travaux
 encore en cours et supprime les fichiers temporaires ; les rapports deja conserves restent disponibles.
 
 Les boites T5 disposent d'une legende permanente : bleu clair non evalue,
-vert conforme (hauteur jusqu'a 2 mm, longueur/largeur jusqu'a 3 mm inclus), orange orientation probable
+vert conforme (écart jusqu'à 3 mm inclus sur chaque axe), orange orientation probable
 ou indecidable, violet longueur T4/C6,
 turquoise largeur T5/C9, jaune hauteur T5/LzB, rouge plusieurs dimensions hors
 tolerance, rose largeur invalide avec C9 actif. Le survol donne les mesures,
@@ -272,7 +307,7 @@ un decalage moyen +3,7 mm et une erreur moyenne 6,3 mm. Les chiffres sur toutes
 les mesures restent accessibles dans les details. Le **Bilan des mesures de la
 trace** distingue les observations, leur repetition par produit et les controles
 a envisager, sans conclure automatiquement a une cause.
-Une anomalie depasse 2 mm en hauteur et 3 mm en longueur/largeur, en valeur
+Une anomalie dépasse strictement 3 mm en hauteur, longueur ou largeur, en valeur
 absolue. Les limites exactes restent conformes. Ces seuils partages s'appliquent
 aux couleurs, aux diagnostics et au PDF. Regenerer le rapport pour utiliser le
 nouveau seuil hauteur ; les anciens rapports gardent leurs seuils historiques. Les references sont des produits
@@ -287,7 +322,7 @@ incomplete est exclue. Une UNKNOWN correctement relue reste eligible, comme
 un produit reconnu puis rejete `[Dinh]`. La rubrique **Boites dans le mauvais sens** liste toutes les references avec une
 orientation probable, sans filtre de 10 %, et separe les orientations indecidables.
 Les proportions portent sur les cycles exploitables du produit avant exclusion
-pour orientation. Un clic rejoint sa premiere boite concernee apres les trois
+pour orientation. Un clic rejoint sa dernière boîte concernée après les trois
 mesures ; chaque boite conserve sa navigation. Les permutations les plus proches
 restent une deduction, pas une certification du sens physique.
 Le sens est estime en comparant la somme
@@ -297,13 +332,22 @@ probables et indecidables sont comptees separement ; cette estimation ne certifi
 pas le sens physique de la boite.
 
 Dans **Trop petites / Trop grandes**, cliquer sur une reference ouvre son detail
-et rejoint l'etat complet de la boite au pire ecart, apres les trois mesures.
-L'axe choisit le detail ; l'instant conserve les valeurs du rapport. A egalite,
-la premiere ligne source puis le cycle departagent les boites. Les autres boites
+et rejoint l'état complet de la dernière boîte concernée, après les trois mesures.
+L'axe choisit le détail ; l'instant conserve les valeurs du rapport. Les pires
+écarts restent indiqués dans les statistiques. Les autres boîtes
 restent accessibles individuellement. Sans ligne source ou sans viewer lie, la
 navigation est indisponible et le detail web reste consultable. L'identite et les
 trois valeurs sont verifiees dans cette seule frame. Un ancien rapport sans cible
 complete doit etre regenere depuis la trace.
+
+Les occurrences des problèmes, les listes Erreur/Événements et les journées robot
+s'affichent de la plus récente à la plus ancienne. Les aperçus de mesures montrent
+les trois dernières boîtes, puis toutes les autres restent paginées dans cet ordre.
+Les autres diagnostics présentent au plus les dix dernières preuves distinctes ;
+les demandes de vidage T5 et prises confirmées partagent cette limite.
+Les compteurs et priorités portent toujours sur la trace complète. La trace brute
+et le player gardent leur ordre chronologique normal. Recharger la trace et
+régénérer les rapports pour appliquer ce nouvel ordre.
 Le rapport commence par trois priorites maximum, avec un constat et un premier
 controle. Les diagnostics de dimensions sont critiques des 10 % des comparables
 et au moins 10 boites ; leur priorite tient compte de la proportion concernee,

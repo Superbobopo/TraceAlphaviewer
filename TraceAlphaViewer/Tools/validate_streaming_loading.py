@@ -20,6 +20,9 @@ def _capture(source_tree, request_path, output_path):
     from Models.loading_worker import run
     with Path(request_path).open('rb') as stream:
         request = pickle.load(stream)
+    from Models.dimension_check import DIMENSION_TOLERANCES_MM
+    # Comparer les chargements avec la même politique métier actuelle.
+    DIMENSION_TOLERANCES_MM.update(request.pop('validation_tolerances'))
     messages = []
     run(request, lambda kind, payload: messages.append((kind, payload)))
     if 'tkinter' in sys.modules or any(name.startswith('Views.') for name in sys.modules):
@@ -86,6 +89,8 @@ class StreamingLoadingTests(unittest.TestCase):
         directory = self.root / f'capture-{self.sequence}'
         directory.mkdir()
         request = dict(request, session=str(directory / 'session'), job_id='validation')
+        from Models.dimension_check import DIMENSION_TOLERANCES_MM
+        request['validation_tolerances'] = dict(DIMENSION_TOLERANCES_MM)
         request_path, result_path = directory / 'request.pkl', directory / 'result.pkl'
         with request_path.open('wb') as stream:
             pickle.dump(request, stream, protocol=pickle.HIGHEST_PROTOCOL)
@@ -127,7 +132,7 @@ class StreamingLoadingTests(unittest.TestCase):
         if not (BASELINE / 'Models/loading_worker.py').is_file():
             return
         expected = self.capture(BASELINE, request)['artifacts']
-        # Seuls ces trois titres ont ete enrichis ; toutes les donnees restent comparees.
+        # Adapter les champs enrichis sans écarter leurs effectifs de la comparaison.
         from dataclasses import replace
         titles = {
             'T2 eT:-88 - Err: boite deja C4': 'T2 eT:-88 - Err: boite deja C4 (boite deja presente sur C4 avant transfert)',
@@ -136,7 +141,44 @@ class StreamingLoadingTests(unittest.TestCase):
         }
         expected['diagnostics'] = [replace(row, title=titles.get(row.title, row.title))
                                    for row in expected['diagnostics']]
+        expected['diagnostics'] = [
+            replace(row, summary=f"{row.count} tentative(s) de transfert en erreur. "
+                    f"Maximum sur 24 h glissantes : {row.metrics['max_24h_count']}.")
+            if (row.belt, row.code) == ('T2', '-88') else row
+            for row in expected['diagnostics']
+        ]
+        total = expected['camera']['unknown']['total']
+        expected['camera']['good_boxes'] = {'version': 3, 'count': 0, 'total': total}
+        # Chaque segment complet contient deux passages et aucune confirmation robot.
+        segments_with_passages = total // 2
+        expected['camera']['robot_pick_breakdown'] = {
+            'version': 1, 'confirmed': {},
+            'unconfirmed': {'creation_not_observed': segments_with_passages,
+                            'camera_unconfirmed': segments_with_passages} if segments_with_passages else {},
+        }
+        expected['measurements']['technical_exclusion_families'] = {}
+        if request['mode'] == 'file':
+            expected['measurements']['excluded_cycles'] = (
+                [(7, 0, 13, 13, 'camera_unconfirmed', '3400000000001', 13)] if segments_with_passages else [])
+            expected['metadata']['filepath'] = str(Path(request['path']).resolve())
+        metadata = expected['metadata']
+        if segments_with_passages:
+            offsets = [item['line_offset'] for item in metadata['sources']] if 'sources' in metadata else [0]
+            expected['measurements']['excluded_examples'] = {'camera_unconfirmed': [
+                {'line': offset + 13, 'id_alpha': 7, 'id_b': 0, 'reference': '3400000000001'}
+                for offset in reversed(offsets)]}
+        for source in metadata.get('sources', [metadata]):
+            stat = Path(source['filepath']).stat()
+            source['source_stat'] = (stat.st_size, stat.st_mtime_ns)
         actual = result['artifacts']
+        evidence = actual['camera'].get('robot_pick_evidence', {})
+        if segments_with_passages:
+            self.assertEqual(set(evidence['unconfirmed']), {'creation_not_observed', 'camera_unconfirmed'})
+            for examples in evidence['unconfirmed'].values():
+                self.assertEqual(len(examples), segments_with_passages)
+                self.assertEqual([row['line'] for row in examples],
+                                 sorted((row['line'] for row in examples), reverse=True))
+            expected['camera']['robot_pick_evidence'] = evidence
         self.assertEqual(set(actual), set(expected))
         self.assertEqual(len(actual['frames']), len(expected['frames']))
         for index, (frame, old_frame) in enumerate(zip(actual['frames'], expected['frames'])):
@@ -159,6 +201,55 @@ class StreamingLoadingTests(unittest.TestCase):
                 self.assertEqual(result['artifacts']['counts']['frames'], count)
                 self.assert_progress(result, 'file', [str(path.resolve())])
                 self.assert_reference(result, request)
+
+    def test_parser_blocks_keep_samples_independent_and_read_legacy(self):
+        from Models.frame_store import BLOCK_SIZE, FrameStore, write_frame_store_iter
+        from Parser.trace_parser import iter_frames
+
+        path = self.root / 'blocs.old'
+        path.write_text(_trace(BLOCK_SIZE + 3) +
+                        _row(BLOCK_SIZE + 3, 'T1: WAIT-COND eT1:0').replace('.0 ', '.10 '), encoding='latin-1')
+        expected = list(iter_frames(str(path), min_dt=0))
+        for parser_frames in (False, True):
+            with self.subTest(parser_frames=parser_frames):
+                store = self.root / str(parser_frames)
+                source = iter_frames(str(path), min_dt=0, _borrow_for_loading=parser_frames)
+                write_frame_store_iter(source, store, parser_frames=parser_frames)
+                with FrameStore(store) as frames:
+                    self.assertEqual(list(map(repr, frames)), list(map(repr, expected)))
+                    self.assertEqual(frames[-1], expected[-1])
+                    frames[BLOCK_SIZE - 2].boxes_on_T5[0].name = 'Test de détachement'
+                    self.assertEqual(frames[BLOCK_SIZE - 1], expected[BLOCK_SIZE - 1])
+                    self.assertEqual(frames[BLOCK_SIZE], expected[BLOCK_SIZE])
+                with (store / 'frames.bin').open('r+b') as stream:
+                    stream.truncate(stream.seek(0, os.SEEK_END) - 3)
+                with FrameStore(store) as frames, self.assertRaises(OSError):
+                    _ = frames[-1]
+
+    def test_parser_block_tracks_equal_values_of_different_types(self):
+        from Models.frame_store import FrameStore, write_frame_store_iter
+        from Models.state import _MachineStateForLoading
+
+        frame = _MachineStateForLoading()
+        frame.boxes_on_T5.append(frame.box_type(id_alpha=7))
+        box = frame.boxes_on_T5[0]
+
+        def snapshots():
+            frame.line_num = 1
+            box.length_mm = 106
+            yield frame
+            frame.line_num = 2
+            yield frame
+            frame.line_num = 3
+            box.length_mm = 106.0
+            yield frame
+
+        write_frame_store_iter(snapshots(), self.root / 'frames', parser_frames=True)
+        with FrameStore(self.root / 'frames') as frames:
+            values = [row.boxes_on_T5[0].length_mm for row in frames]
+            self.assertEqual(values, [106, 106, 106.0])
+            self.assertEqual(list(map(type, values)), [int, int, float])
+            self.assertIsNot(frames[0].boxes_on_T5[0], frames[1].boxes_on_T5[0])
 
     def test_folder_two_segments_and_parallel_detail(self):
         from Models.folder_catalog import catalog_folder

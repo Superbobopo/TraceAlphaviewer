@@ -159,6 +159,18 @@ class FolderGroupsTests(unittest.TestCase):
         self.assertEqual([row['count'] for row in daily], [5, None, None, 5])
         self.assertEqual([row['observed'] for row in daily], [True, False, False, True])
 
+    def test_explicit_c4_errors_keep_dated_window_and_local_recovery(self):
+        failure = 'T2: Transfert de T2->EA terminé sur ERREUR -88'
+        first = self.source('first', '2025-01-01T00:00:00',
+                            [failure] * 5 + ['tEA-T3: ERREUR transfert EA->T3 -43'])
+        second = self.source('second', '2025-01-01T23:59:56',
+                             [failure] * 5 + ['le transfert (EA->T3) est terminé'])
+        incidents = {row.code: row for row in self.analyze([first, second])['diagnostics']}
+        self.assertEqual(incidents['-88'].count, 10)
+        self.assertEqual(incidents['-88'].metrics['max_24h_count'], 10)
+        self.assertEqual(incidents['-88'].severity, 'error')
+        self.assertIsNone(incidents['-43'].metrics['last_recovery'])
+
     def test_no_cross_segment_reset_camera_or_c2_pending(self):
         first = self.source('pending', '2025-01-01T12:00:00', [
             'Temps depuis RESET carte ALPHA : 100 mn',

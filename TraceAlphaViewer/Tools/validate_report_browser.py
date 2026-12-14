@@ -15,9 +15,374 @@ from Models.diagnostic import build_diagnostics, DiagnosticIncident
 from Models.diagnostic_report import write_diagnostic_report, build_diagnostic_report_html, build_report_payload
 from Models.measurement_analysis import analyze_measurements
 from Models.report_bridge import ReportBridge
+from Models.health_radar import build_health_radar
 
 
 class BrowserTests(unittest.TestCase):
+    def test_technical_measurement_families_counts_links_and_pdf(self):
+        from playwright.sync_api import sync_playwright
+        import pypdfium2 as pdfium
+        from Models.group_analysis import _measurement_union
+        from Models.measurement_analysis import analyze_measurements
+
+        references = (['ALPHA-INC-1'] * 11 + ['ALPHA-DIF-2', 'UNKNOWN',
+                      'ALPHA-DET-195[HDim]', 'ALPHA-DET-192[Lz]',
+                      'ALPHA-DET-ABB', 'ALPHA-DET-ZZ-2', ''])
+        frames = samples(len(references))
+        for frame, reference in zip(frames, references):
+            frame.boxes_on_T5[0].barcode = reference
+        payload = build_report_payload([], frames)
+        families = payload['technical_exclusion_families']
+        self.assertEqual({key: group['count'] for key, group in families.items()},
+                         {'Inconnues': 13, 'ALPHA-DET-HDIM': 1, 'ALPHA-DET-LZ': 1,
+                          'Autres codes techniques': 1, 'ALPHA-DET-ZZ': 1, 'Références absentes': 1})
+        self.assertEqual(len(families['Inconnues']['examples']), 10)
+        self.assertEqual(payload['measurements']['excluded']['unknown'], len(references))
+        combined = _measurement_union([analyze_measurements(frames[:7]), analyze_measurements(frames[7:])])
+        self.assertEqual(combined['technical_exclusion_families'], analyze_measurements(frames)['technical_exclusion_families'])
+        with tempfile.TemporaryDirectory() as temporary, sync_playwright() as playwright:
+            path = Path(temporary)
+            report = write_diagnostic_report([], path, frames)
+            legacy = path / 'ancien.html'
+            legacy.write_text(build_diagnostic_report_html([], payload={
+                key: value for key, value in payload.items() if key != 'technical_exclusion_families'
+            }), encoding='utf8')
+            bridge = ReportBridge()
+            try:
+                browser = playwright.chromium.launch(channel='msedge', headless=True)
+                page = browser.new_page(viewport={'width': 390, 'height': 850})
+                page.goto(bridge.register(report))
+                page.locator('[data-open=measure-excluded] > summary').click()
+                page.locator('[data-open=exclusion-unknown] > summary').click()
+                family = page.locator('[data-open=technical-exclusion-ALPHA-DET-HDIM]')
+                family.locator('summary').click()
+                proof = family.locator('[data-source-navigate]').first
+                received = []
+
+                def take_command():
+                    target, done, response = bridge.commands.get(timeout=5)
+                    received.append(target)
+                    response.update(ok=True, line=target['line'])
+                    done.set()
+
+                thread = threading.Thread(target=take_command)
+                thread.start()
+                proof.click()
+                thread.join(6)
+                self.assertEqual([(target['line'], target['source_line']) for target in received],
+                                 [(families['ALPHA-DET-HDIM']['examples'][0]['line'], True)])
+                self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+                with page.expect_download() as downloaded:
+                    page.locator('[data-pdf]').click()
+                with pdfium.PdfDocument(downloaded.value.path()) as document:
+                    text = '\n'.join(item.get_textpage().get_text_range() for item in document)
+                    self.assertIn('ALPHA-DET-HDIM', text)
+                    self.assertIn('ALPHA-DET-LZ', text)
+                page.goto(legacy.as_uri())
+                page.locator('[data-open=measure-excluded] > summary').click()
+                old = page.locator('[data-open=exclusion-unknown]')
+                old.locator('summary').click()
+                self.assertEqual(old.locator('.report-reason').count(), 0)
+                self.assertEqual(old.locator('.robot-occurrence').count(), 10)
+                browser.close()
+            finally:
+                bridge.close()
+
+    def test_legacy_alpha_identity_in_web_report_and_pdf(self):
+        from playwright.sync_api import sync_playwright
+        import pypdfium2 as pdfium
+
+        payload = build_report_payload([])
+        payload['source']['identity'] = dict(alpha_database='BASEALPHA1_TEST.MDB',
+                                             pharmacy_database=None, alpha_number=None,
+                                             pharmacy='Test')
+        with tempfile.TemporaryDirectory() as temporary, sync_playwright() as playwright:
+            path = Path(temporary) / 'rapport.html'
+            path.write_text(build_diagnostic_report_html([], payload=payload), encoding='utf8')
+            browser = playwright.chromium.launch(channel='msedge', headless=True)
+            page = browser.new_page()
+            page.goto(path.as_uri())
+            self.assertEqual(page.locator('.pharmacy-name').inner_text(), 'Pharmacie Test')
+            self.assertEqual(page.locator('.alpha-identity').inner_text(), 'BASEALPHA1_TEST.MDB')
+            with page.expect_download() as downloaded:
+                page.locator('[data-pdf]').click()
+            with pdfium.PdfDocument(downloaded.value.path()) as document:
+                self.assertIn('Pharmacie Test', document[0].get_textpage().get_text_range())
+            browser.close()
+
+    def test_diagnostics_by_machine_zone(self):
+        from playwright.sync_api import sync_playwright
+
+        payload = build_report_payload([])
+        cases = [
+            ('CUBESTOP_C4_BLOCKED', 'EA', 'T2/C4/T3'),
+            ('-43', 'T3', 'T3/C4'),
+            ('-88', 'T2', 'T2/C4'),
+            ('-46', 'T3', 'Autre'),
+            ('C5_SIGNAL_ANOMALY', 'T3', 'T3/C5'),
+            ('-46', 'T4', 'Autre'),
+        ]
+        payload['groups'] = [
+            dict(id=f'zone-{index}', code=code, belt=belt, field_zone_label=zone,
+                 title=f'Diagnostic fictif {index}', severity='warning', metric='2 occurrences')
+            for index, (code, belt, zone) in enumerate(cases)
+        ]
+        payload['priority'] = [payload['groups'][3]]
+        with tempfile.TemporaryDirectory(dir=ROOT/'build') as folder, sync_playwright() as playwright:
+            path = Path(folder)/'diagnostics.html'
+            path.write_text(build_diagnostic_report_html([], payload=payload), encoding='utf8')
+            browser = playwright.chromium.launch(channel='msedge', headless=True)
+            page = browser.new_page(viewport={'width': 1440, 'height': 850})
+            page.goto(path.as_uri())
+            diagnostics = page.locator('.diagnostic-list')
+            self.assertEqual(diagnostics.locator(':scope > h2').inner_text(), 'Tous les diagnostics')
+            self.assertEqual(diagnostics.locator('input, select, .diagnostic-view-menu').count(), 0)
+            zones = diagnostics.locator('.diagnostic-index-zone')
+            self.assertEqual(zones.locator('h3').all_text_contents(), ['T2/C4/T3', 'T3/C5', 'Autre'])
+            self.assertEqual(zones.first.locator('button').count(), 4)
+            self.assertEqual(diagnostics.locator('.diagnostic-index button').count(), len(cases))
+            self.assertEqual(diagnostics.locator('.diagnostic-pane > details[open]').get_attribute('data-group'), 'zone-0')
+
+            for width in (1440, 390):
+                page.set_viewport_size({'width': width, 'height': 850})
+                different_zone = diagnostics.locator('[data-diagnostic-select=zone-4]')
+                different_zone.scroll_into_view_if_needed()
+                nav = diagnostics.locator('.diagnostic-index')
+                scroll = nav.evaluate('(node) => node.scrollTop')
+                different_zone.click()
+                self.assertEqual(nav.evaluate('(node) => node.scrollTop'), scroll)
+                detail = diagnostics.locator('.diagnostic-pane > details[open]')
+                self.assertEqual(detail.get_attribute('data-group'), 'zone-4')
+                self.assertEqual(different_zone.get_attribute('aria-pressed'), 'true')
+                if width == 390:
+                    self.assertLess(nav.bounding_box()['y'], detail.bounding_box()['y'])
+                else:
+                    self.assertLess(nav.bounding_box()['x'], detail.bounding_box()['x'])
+                self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+                page.locator('[data-priority=zone-3]').click()
+                self.assertEqual(detail.get_attribute('data-group'), 'zone-3')
+            browser.close()
+
+    def test_good_box_counter_web_offline_pdf_and_legacy(self):
+        import pypdfium2 as pdfium
+        from playwright.sync_api import sync_playwright
+        from Models.state import MachineState
+        frame, = samples(1, 0)
+        frame.line_num = 5
+        frame.raw_lines = [(1, 'idCB2: --> Réf:DEMO-0 (Nboite=1)'),
+                           (2, 'transfert T3->T4 terminé idB=1'),
+                           (3, "BdD: Création de la boite 'DEMO-0' PRODUIT FICTIF x=942 IdA:100"),
+                           (5, 'Mesure finale fictive'),
+                           (6, '-ajoute cette boite (id:100 DEMO-0) à la liste des boites valides')]
+        box = frame.boxes_on_T5[0]
+        box.id_b = 1
+        box.measured_t4_length_mm, box.measured_t5_width_mm = 60, 100
+        box.measured_t4_line = box.measured_t5_line = box.measured_height_line = 5
+        frames = [frame, MachineState(line_num=7, timestamp=1, timestamp_str='09:00:01',
+                                      raw_lines=[(7, 'OMEGA:T5-DEL-PACK@Ok@100')]),
+                  MachineState(line_num=8, timestamp=16, timestamp_str='09:00:16', raw_lines=[
+                      (8, 'OMEGA:MOT-AUX@R@12@1@20@800@@10@10@@Y'), (9, 'ALPHA:MOT-AUX@Ok'),
+                      (10, 'SendCde: envoi cde machine(1): MR,12,1,20,800    --> Ok')]),
+                  MachineState(line_num=11, timestamp=31, timestamp_str='09:00:31',
+                               raw_lines=[(11, 'OMEGA:ALLOW-TRANSM-PACK@Ok@100')])]
+        payload = build_report_payload([], frames)
+        self.assertEqual(payload['good_boxes'], {'version': 3, 'count': 1, 'total': 1})
+        camera_report = {}
+        build_diagnostics(frames, [], camera_report_output=camera_report)
+        self.assertEqual(camera_report['good_boxes'], payload['good_boxes'])
+        with tempfile.TemporaryDirectory(dir=ROOT / 'build') as directory:
+            output = Path(directory)
+            report = write_diagnostic_report([], output, frames, source_name='BOÎTE FICTIVE')
+            offline = output / 'secours.html'
+            offline.write_text(build_diagnostic_report_html([], payload=payload), encoding='utf-8')
+            partial = output / 'sans-detail.html'
+            partial_payload = dict(payload, robot_pick_breakdown=None)
+            partial.write_text(build_diagnostic_report_html([], payload=partial_payload), encoding='utf-8')
+            cases = output / 'motifs.html'
+            good_boxes = {'version': 3, 'count': 1226, 'total': 2078}
+            unknown = {'count': 214, 'total': 2078}
+            cases_payload = dict(payload, good_boxes=good_boxes, unknown=unknown,
+                                 measurements=dict(payload['measurements'], excluded_count=1,
+                                                   excluded={'incomplete': 1}),
+                                 measurement_exclusion_examples={'incomplete': [
+                                     {'line': 11, 'id_alpha': 100, 'navigation_id': 'source:11'}]},
+                                 health_radar=build_health_radar({'version': 2}, [], camera={
+                                     'good_boxes': good_boxes, 'unknown': unknown}),
+                                 robot_pick_breakdown={'version': 1,
+                                     'confirmed': {'unknown_cb1_cb2': 183, 'unknown_cb2': 525,
+                                                   't5_short_length': 1, 't5_inconsistent_dimensions': 1},
+                                     'unconfirmed': {'unknown_cb1_cb2': 31, 'creation_refused': 106,
+                                                     'unknown_t3_recovery': 3, 't5_missing_lot': 1,
+                                                     'laser_check': 1},
+                                     't5_reference_changes': 290},
+                                 robot_pick_examples={'confirmed': {'unknown_cb1_cb2': [
+                                     {'line': 2, 'navigation_id': 'source:2', 'id_alpha': 100,
+                                      'final_reference': 'ALPHA-INC-F[MqL]', 'original_cip': '',
+                                      't5_proof': {'line': 3, 'navigation_id': 'source:3',
+                                                   'label': 'Code attribué sur T5', 'time_str': '09:00:16'}}]},
+                                     'unconfirmed': {'creation_refused': [
+                                     {'line': 6, 'navigation_id': 'source:6', 'id_b': 2},
+                                     {'line': 5, 'navigation_id': 'source:5', 'id_b': 1}],
+                                     'unknown_t3_recovery': [
+                                         {'line': 4, 'navigation_id': 'source:4', 'weight_delta_g': '26,7',
+                                          'reference': 'ALPHA-INC-A1', 'cube_stop': 'N'},
+                                         {'line': 3, 'weight_delta_g': '12', 'cube_stop': 'Y'},
+                                         {'line': 2, 'weight_delta_g': '9', 'cube_stop': None}]}})
+            cases.write_text(build_diagnostic_report_html([], payload=cases_payload), encoding='utf-8')
+            with patch('Models.diagnostic_report.build_report_payload', return_value=cases_payload):
+                connected_report = write_diagnostic_report([], output, frames)
+            legacy = output / 'ancien.html'
+            previous = output / 'ancien-calcul.html'
+            previous.write_text(build_diagnostic_report_html([], payload=dict(
+                cases_payload, good_boxes=dict(good_boxes, version=2))), encoding='utf-8')
+            payload.pop('good_boxes')
+            legacy.write_text(build_diagnostic_report_html([], payload=payload), encoding='utf-8')
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel='msedge', headless=True)
+                page = browser.new_page()
+                for path in (report, offline):
+                    for width in (1440, 390):
+                        page.set_viewport_size({'width': width, 'height': 900})
+                        page.goto(path.as_uri())
+                        good = page.locator('.good-box-counter')
+                        self.assertEqual(good.locator('.unknown-caption').inner_text(), 'Bonnes prises')
+                        self.assertIn('1 / 1', good.get_attribute('aria-label'))
+                        self.assertIn('100,0 %', good.inner_text())
+                        self.assertEqual(page.locator('.box-counters .counter-grid > *').count(), 2)
+                        self.assertIn('1 passages', page.locator('.counter-population').inner_text())
+                        self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'))
+                        self.assertIn('Le bandeau caméras compte les passages (1)', page.locator('.measurement-intro').text_content())
+                        good.focus()
+                        page.keyboard.press('Enter')
+                        self.assertTrue(page.url.endswith('#bilan-prises-robot'))
+                        self.assertEqual(page.locator('[data-open=robot-good-turntable_corrected]').count(), 0)
+                    with page.expect_download() as download:
+                        page.locator('[data-pdf]').click()
+                    pdf = output / f'{path.stem}.pdf'
+                    download.value.save_as(pdf)
+                    document = pdfium.PdfDocument(pdf)
+                    text = document[0].get_textpage().get_text_range()
+                    self.assertIn('Bonnes boîtes prises par le robot', text)
+                    self.assertIn('1 / 1', text)
+                    self.assertNotIn('par le plateau tournant', text)
+                    document.close()
+                page.goto(legacy.as_uri())
+                self.assertIn('Régénérer le rapport', page.locator('.good-box-counter').inner_text())
+                page.goto(previous.as_uri())
+                self.assertIn('Ancien calcul', page.locator('#bilan-prises-robot > .report-note').inner_text())
+                page.goto(partial.as_uri())
+                page.locator('a.good-box-counter').click()
+                self.assertIn('Régénérer le rapport', page.locator('#bilan-prises-robot').inner_text())
+                page.goto(cases.as_uri())
+                page.locator('a.good-box-counter').click()
+                families = page.locator('.robot-family')
+                self.assertGreater(families.count(), 4)
+                self.assertEqual(page.locator('.robot-family[open]').count(), 0)
+                for group, total in (('confirmed', 710), ('unconfirmed', 142)):
+                    counts = page.locator(f'.robot-panel-{group} .robot-family > summary > b')
+                    values = [int(value.replace('\u202f', '')) for value in counts.all_text_contents()]
+                    self.assertEqual(values, sorted(values, reverse=True))
+                    self.assertEqual(sum(values), total)
+                self.assertEqual(page.locator('.robot-panel-confirmed > header > strong').inner_text(), '710')
+                self.assertEqual(page.locator('.robot-panel-unconfirmed > header > strong').inner_text(), '142')
+                for group, family, label in (
+                    ('confirmed', 'camera', 'UNKNOWN attribué à CB2 seul'),
+                    ('unconfirmed', 'product', 'Référence absente, création refusée'),
+                    ('confirmed', 't5', '[Dinh] Dimensions incohérentes'),
+                    ('unconfirmed', 't5', '[Lz] Contrôle laser non validé'),
+                    ('unconfirmed', 'product', '[MqL] Code lot manquant'),
+                ):
+                    family_details = page.locator(f'[data-open=robot-family-{group}-{family}]')
+                    family_details.locator(':scope > summary').click()
+                    self.assertIn(label, family_details.inner_text())
+                    self.assertEqual(page.locator(f'.robot-panel-{group} .robot-family[open]').count(), 1)
+                self.assertIn('10,3 %', page.locator('.unknown-counter').inner_text())
+                self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'))
+                self.assertEqual(page.locator('.unknown-scope,.robot-camera-note,.robot-reference-changes').count(), 0)
+                for group, count in (('confirmed', '183'), ('unconfirmed', '31')):
+                    self.assertEqual(page.locator(f'[data-open=robot-{group}-unknown_cb1_cb2] summary b').text_content(), count)
+                for width in (1440, 390):
+                    page.set_viewport_size({'width': width, 'height': 900})
+                    page.goto(cases.as_uri())
+                    label = page.locator('.health-label[data-health-axis=good_picks]')
+                    self.assertEqual(page.locator('.health-label').count(), 7)
+                    self.assertIn('59,0 %', label.text_content())
+                    self.assertTrue(page.locator('.health-svg').evaluate(
+                        '''svg => Array.from(svg.querySelectorAll('.health-label')).every(node => {
+                            const box = node.getBBox(), view = svg.viewBox.baseVal;
+                            return box.x >= 0 && box.x + box.width <= view.width &&
+                                   box.y >= 0 && box.y + box.height <= view.height;
+                        })'''))
+                    label.press('Enter')
+                    self.assertTrue(page.url.endswith('#bilan-prises-robot'))
+                    codes = page.locator('[data-open=robot-family-confirmed-t5]')
+                    codes.locator(':scope > summary').click()
+                    self.assertEqual(codes.locator('summary code').all_text_contents(), ['[LgMin]', '[Dinh]'])
+                    self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'))
+                    page.goto(cases.as_uri())
+                    page.locator('.health-point[data-health-axis=good_picks]').click()
+                    self.assertTrue(page.url.endswith('#bilan-prises-robot'))
+                with page.expect_download() as download:
+                    page.locator('[data-pdf]').click()
+                pdf = output / 'radar-sept-axes.pdf'
+                download.value.save_as(pdf)
+                document = pdfium.PdfDocument(pdf)
+                text = document[0].get_textpage().get_text_range()
+                self.assertIn('Bonnes prises', text)
+                self.assertIn('59,0 %', text)
+                document.close()
+                page.locator('[data-open=robot-family-unconfirmed-product] > summary').click()
+                reason = page.locator('[data-open=robot-unconfirmed-creation_refused]')
+                reason.locator('summary').click()
+                self.assertTrue(reason.locator('.robot-occurrence').first.is_disabled())
+                page.locator('[data-open=robot-family-unconfirmed-camera] > summary').click()
+                recovery = page.locator('[data-open=robot-unconfirmed-unknown_t3_recovery]')
+                recovery.locator('summary').click()
+                for label in ('26,7 g', 'CubeStop absent', 'CubeStop présent', 'Configuration CubeStop inconnue',
+                              'retour au zéro'):
+                    self.assertIn(label, recovery.inner_text())
+                bridge = ReportBridge()
+                try:
+                    page.goto(bridge.register(connected_report))
+                    page.locator('[data-connected=true]').wait_for()
+                    for group, family in (('confirmed', 'camera'), ('unconfirmed', 'camera'),
+                                          ('unconfirmed', 'product')):
+                        page.locator(f'[data-open=robot-family-{group}-{family}] > summary').click()
+                    unknown_detail = page.locator('[data-open=robot-confirmed-unknown_cb1_cb2]')
+                    unknown_detail.locator('summary').click()
+                    unknown_detail.get_by_role('button', name='Code attribué sur T5', exact=False).click()
+                    target, done, response = bridge.commands.get(timeout=5)
+                    response.update(ok=True, line=target['line'])
+                    done.set()
+                    self.assertEqual((target['line'], target['source_line']), (3, True))
+                    reason.locator('summary').click()
+                    lines = reason.locator('.robot-occurrence')
+                    self.assertEqual(lines.evaluate_all('(rows)=>rows.map(row=>row.dataset.sourceNavigate)'),
+                                     ['source:6', 'source:5'])
+                    lines.first.click()
+                    target, done, response = bridge.commands.get(timeout=5)
+                    response.update(ok=True, line=target['line'])
+                    done.set()
+                    self.assertEqual((target['line'], target['source_line']), (6, True))
+                    page.locator('[data-open=robot-family-unconfirmed-camera] > summary').click()
+                    recovery.locator('summary').click()
+                    recovery.locator('button.robot-occurrence').click()
+                    target, done, response = bridge.commands.get(timeout=5)
+                    response.update(ok=True, line=target['line'])
+                    done.set()
+                    self.assertEqual((target['line'], target['source_line']), (4, True))
+                    page.locator('[data-open=measure-excluded] > summary').click()
+                    exclusion = page.locator('[data-open=exclusion-incomplete]')
+                    exclusion.locator('summary').click()
+                    exclusion.locator('[data-source-navigate]').click()
+                    target, done, response = bridge.commands.get(timeout=5)
+                    response.update(ok=True, line=target['line'])
+                    done.set()
+                    self.assertEqual((target['line'], target['code']), (11, 'MEASUREMENT_EXCLUDED'))
+                finally:
+                    bridge.close()
+                browser.close()
+
     def test_measurement_tables_align_with_uneven_observations(self):
         from playwright.sync_api import sync_playwright
         frames=product_samples([('FICTIF',[-4]*2+[4]*6+[0]*18+[-2,-1,1,2,3,5])])
@@ -110,7 +475,7 @@ class BrowserTests(unittest.TestCase):
                 side=page.locator('.camera-sidebar').bounding_box()
                 if width>=1360:
                     self.assertGreater(side['x'],main['x']+main['width'])
-                    self.assertEqual(round(side['width']),280)
+                    self.assertAlmostEqual(side['width'],max(280,min(410,.16*width)),delta=2)
                 else:
                     self.assertGreaterEqual(side['y'],main['y']+main['height'])
                     self.assertLess(side['y'],page.locator('[data-open=measurements]').bounding_box()['y'])
@@ -145,13 +510,12 @@ class BrowserTests(unittest.TestCase):
                     page.goto(url)
                     if local:
                         page.locator('[data-connected="true"]').wait_for()
-                    self.assertIn('1 / 3', page.locator('.unknown-counter').inner_text())
-                    page.locator('[data-family]').select_option('references')
+                    self.assertIn('1 sur 3', page.locator('.unknown-counter').get_attribute('aria-label'))
+                    page.locator('[data-diagnostic-select^="REFERENCE_ABSENT:"]').click()
                     group = page.locator('details[data-group]')
                     self.assertEqual(group.count(), 1)
                     self.assertIn('chargement manuel requis', group.inner_text())
                     self.assertIn('1 boîte(s) / 3 passages', group.inner_text())
-                    group.locator(':scope > summary').click()
                     self.assertIn(CIP, group.inner_text())
                     group.locator('.incident-series > summary').click()
                     sample = group.locator('.evidence .sample').first
@@ -227,11 +591,24 @@ class BrowserTests(unittest.TestCase):
                 page.goto(path.as_uri())
                 self.assertEqual(page.locator('.hero-title').evaluate('(node)=>getComputedStyle(node).textAlign'),'center')
                 self.assertEqual(page.locator('.hero-meta .meta-item').count(),3)
-                for width in (1920,1440,1280):
+                for width in (2560,1920,1440,1280):
                     page.set_viewport_size({'width':width,'height':1600})
+                    self.assertAlmostEqual(page.locator('.report').bounding_box()['width'],
+                                           page.evaluate('document.documentElement.clientWidth'), delta=2)
+                    title=page.locator('.hero-title').bounding_box()
+                    footer=page.locator('.hero-footer').bounding_box()
+                    self.assertGreaterEqual(footer['y'],title['y']+title['height'])
                     positions=page.locator('.priority-grid .priority-action').evaluate_all('(nodes)=>nodes.map(node=>node.getBoundingClientRect().top)')
                     self.assertLess(max(positions)-min(positions),1)
                 page.set_viewport_size({'width':1440,'height':1600})
+                self.assertEqual(page.locator('.report-nav').count(),0)
+                index=page.locator('.diagnostic-index')
+                self.assertLess(index.bounding_box()['x'],page.locator('.diagnostic-pane').bounding_box()['x'])
+                second=index.locator('button').nth(1)
+                second.press('Enter')
+                current=page.locator('.diagnostic-pane details.group[open]')
+                self.assertEqual(current.get_attribute('data-group'),second.get_attribute('data-diagnostic-select'))
+                self.assertTrue(current.locator('.group-body').is_visible())
                 for axis,values in distributions.items():
                     table=page.locator(f'[data-axis={axis}] .measurement-distribution')
                     self.assertEqual(table.locator('tbody tr').count(),5)
@@ -324,8 +701,8 @@ class BrowserTests(unittest.TestCase):
                     self.assertIn('50 mm',panel.locator('.orientation-matches').first.inner_text())
                     self.assertEqual(panel.locator('.measure-bad').count(),0)
                     if local:
-                        self.assertEqual(target['frame_index'],1)
-                        self.assertEqual(measurement_box_in_frame(frames[1],target['sample']).id_alpha,101)
+                        self.assertEqual(target['frame_index'],3)
+                        self.assertEqual(measurement_box_in_frame(frames[3],target['sample']).id_alpha,103)
                         received=[]
                         def navigate_box():
                             command,done,result=bridge.commands.get(timeout=10)
@@ -410,7 +787,7 @@ class BrowserTests(unittest.TestCase):
                     target=self._open_reference(page,panel,'RARE',bridge if local else None,keyboard=True)
                     self.assertEqual(panel.locator('.reference-proofs > .sample').count(),2)
                     self.assertIn('+136,0 mm',panel.inner_text())
-                    if local:self.assertEqual(target['frame_index'],0)
+                    if local:self.assertEqual(target['frame_index'],1)
                     panel.get_by_role('button',name='Retour aux références').click()
                     rare=panel.locator('.rare-products')
                     self.assertTrue(rare.evaluate('(node)=>node.open'))
@@ -457,9 +834,11 @@ class BrowserTests(unittest.TestCase):
                 self.assertIn('T5_WIDTH',page.locator('[data-priority]').first.get_attribute('data-priority'))
                 self.assertIn('T5_WIDTH',page.locator('details[data-group]').first.get_attribute('data-group'))
                 self.assertIn('Critique',page.locator('details[data-group]').first.locator(':scope > summary').inner_text())
-                rows=page.locator('details[data-group]').filter(has=page.locator('h3',has_text='Dimensions globales fictives')).locator('.group-recurrence')
-                self.assertEqual(rows.count(),5)
-                for i,count in enumerate((460,30,22,4,1)):self.assertIn(f'{count} boîtes',rows.nth(i).inner_text())
+                page.locator('[data-diagnostic-select]').filter(has_text='Dimensions globales fictives').click()
+                group=page.locator('.diagnostic-pane details.group')
+                rows=group.locator('.group-recurrence')
+                self.assertEqual(rows.count(),4)
+                for i,count in enumerate((460,22,4,1)):self.assertIn(f'{count} boîtes',rows.nth(i).inner_text())
                 self.assertTrue(page.locator('.hero').evaluate("(node)=>getComputedStyle(node).backgroundImage.includes('linear-gradient')"))
                 page.screenshot(path=str(output/'rapport-priorites-distribution.png'),full_page=True)
             browser.close()
@@ -479,6 +858,9 @@ class BrowserTests(unittest.TestCase):
         report=write_diagnostic_report(incidents,output,frames,source_name='SEUIL HAUTEUR FICTIF')
         fallback=output/'secours-hauteur.html'
         fallback.write_text(build_diagnostic_report_html(incidents,frames),encoding='utf-8')
+        saved=output/'ancien-seuil-explicite-hauteur.html'
+        with patch.dict('Models.dimension_check.DIMENSION_TOLERANCES_MM',{'height':2}):
+            saved.write_text(build_diagnostic_report_html(build_diagnostics(frames,[]),frames),encoding='utf-8')
         with patch.dict('Models.dimension_check.DIMENSION_TOLERANCES_MM',{'height':3}):
             old=analyze_measurements(frames)
             old_incidents=build_diagnostics(frames,[])
@@ -491,7 +873,7 @@ class BrowserTests(unittest.TestCase):
         with sync_playwright() as playwright:
             browser=playwright.chromium.launch(channel='msedge',headless=True)
             page=browser.new_page(viewport={'width':1440,'height':1080})
-            for path,tolerance in ((report,2),(fallback,2),(legacy,3)):
+            for path,tolerance in ((report,3),(fallback,3),(legacy,3),(saved,2)):
                 page.goto(path.as_uri())
                 height=page.locator('[data-axis=height]')
                 self.assertIn(f'À vérifier : écart > {tolerance} mm',height.inner_text())
@@ -529,7 +911,7 @@ class BrowserTests(unittest.TestCase):
             self.assertIn('Comparaison indisponible',content)
             self.assertNotIn('0/0',content)
             page.locator('.measurement-exclusions > summary').click()
-            self.assertIn('identifications caméra non confirmées',page.locator('.measurement-exclusions').inner_text())
+            self.assertIn('Lecture caméra à confirmer',page.locator('.measurement-exclusions').inner_text())
             self.assertTrue(page.locator('[data-measure-axis=length][data-measure-side=under]').is_disabled())
             browser.close()
 
@@ -611,6 +993,9 @@ class BrowserTests(unittest.TestCase):
                     self.assertFalse(page.locator('.measurement-exclusions').evaluate('(node)=>node.open'))
                     page.get_by_role('button',name='Exporter PDF').focus()
                     page.keyboard.press('Tab')
+                    if page.locator('a.good-box-counter').count():
+                        self.assertTrue(page.evaluate('document.activeElement.matches("a.good-box-counter")'))
+                        page.keyboard.press('Tab')
                     self.assertTrue(page.evaluate('document.activeElement.hasAttribute("data-priority")'))
                     page.keyboard.press('Enter')
                     self.assertTrue(page.locator('details[data-group][open]').count())
@@ -751,7 +1136,7 @@ class BrowserTests(unittest.TestCase):
                         self.assertIn(expected,observation.inner_text())
                     self.assertEqual(panel.locator('.reference-proofs > .sample').count(),4)
                     observation.locator('.comparison-examples > summary').click()
-                    example=observation.locator('.sample').filter(has_text='-3,0 mm').first
+                    example=observation.locator('.sample').filter(has_text='-4,0 mm').first
                     self.assertTrue(example.is_visible())
                     if local:
                         received=[]
@@ -766,7 +1151,7 @@ class BrowserTests(unittest.TestCase):
                         example.locator('[data-navigate]').click()
                         page.get_by_role('status').filter(has_text='positionné').wait_for()
                         thread.join(5)
-                        self.assertIn(received[0]['line'],(13,16))
+                        self.assertEqual(received[0]['line'],10)
                         self.assertEqual(received[0]['axis'],'length')
                     else:
                         self.assertTrue(example.locator('[data-navigate]').is_disabled())
@@ -811,10 +1196,9 @@ class BrowserTests(unittest.TestCase):
                 self.assertIn('80',distribution.inner_text())
                 self.assertIn('0,0 mm',distribution.inner_text())
                 card = page.locator('details[data-group]').first
-                self.assertFalse(card.evaluate('(node) => node.open'))
-                self.assertTrue(card.locator('summary .group-recurrence').is_visible())
-                self.assertIn('boîtes en défaut',card.locator(':scope > summary').inner_text())
-                self.assertIn('18',card.locator(':scope > summary .group-recurrence').inner_text())
+                self.assertTrue(card.locator('.group-body .group-recurrence').is_visible())
+                self.assertIn('boîtes en défaut',card.locator('.group-body .group-recurrence').inner_text())
+                self.assertIn('18',card.locator('.group-body .group-recurrence').inner_text())
                 self.assertNotIn('aucun decalage regulier',page.locator('main').inner_text())
                 with page.expect_download() as download:
                     page.get_by_role('button',name='Exporter PDF').click()
@@ -886,7 +1270,7 @@ class BrowserTests(unittest.TestCase):
                         proofs.locator('[data-navigate]').first.click()
                         page.get_by_role('status').filter(has_text='positionné').wait_for()
                         thread.join(5)
-                        self.assertEqual(received[0]['line'],1)
+                        self.assertEqual(received[0]['line'],175)
                         self.assertEqual(received[0]['axis'],'length')
                     else:
                         self.assertTrue(proofs.locator('[data-navigate]').first.is_disabled())
@@ -940,10 +1324,10 @@ class BrowserTests(unittest.TestCase):
                     self.assertIn(expected,text)
                 self.assertEqual(axis.locator('.measure-details').count(),0)
                 self.assertIn('0 boîtes hors tolérance',page.locator('[data-open=measurements] [data-axis=width]').inner_text())
-                card = page.locator('details[data-group]').filter(has_text='T2 eT:-88').first
-                self.assertFalse(card.evaluate('(node) => node.open'))
-                self.assertTrue(card.locator('summary .plain-explanation').is_visible())
-                self.assertIn('capteur C4',card.locator('summary .plain-explanation').inner_text())
+                page.locator('[data-diagnostic-select]').filter(has_text='T2 eT:-88').click()
+                card = page.locator('.diagnostic-pane details.group')
+                self.assertTrue(card.locator('.group-body .plain-explanation').is_visible())
+                self.assertIn('capteur C4',card.locator('.group-body .plain-explanation').inner_text())
                 self.assertIn('À vérifier en premier',page.locator('main').inner_text())
                 pdf_path = output / 'rapport-ecarts.pdf'
                 with page.expect_download() as download:
@@ -979,7 +1363,6 @@ class BrowserTests(unittest.TestCase):
                 page.on('pageerror', lambda error: errors.append(str(error)))
                 page.goto(url)
                 page.get_by_role('heading', name='Rapport d’analyse Alpha').wait_for()
-                page.locator('details[data-group] > summary').first.click()
                 button = page.locator('[data-navigate]').first
                 page.wait_for_function("!document.querySelector('[data-navigate]').disabled")
                 received = []
@@ -993,18 +1376,13 @@ class BrowserTests(unittest.TestCase):
                 button.click()
                 page.get_by_role('status').filter(has_text='positionné').wait_for()
                 thread.join(5)
-                self.assertEqual(received[0]['line'], 1)
+                self.assertEqual(received[0]['line'], 103)
                 self.assertEqual(page.locator('.evidence .sample').count(), 3)
                 page.get_by_role('button', name='Voir les 35 exemples').click()
                 self.assertEqual(page.locator('.evidence .sample').count(), 25)
                 page.get_by_role('button', name='Suivants').click()
                 self.assertEqual(page.locator('.evidence .sample').count(), 10)
-                page.get_by_role('searchbox').fill('INTROUVABLE')
-                page.wait_for_timeout(300)
-                self.assertEqual(page.locator('details[data-group]').count(), 0)
-                page.get_by_role('searchbox').fill('DEMO-1')
-                page.wait_for_timeout(300)
-                self.assertEqual(page.locator('details[data-group]').count(), 1)
+                self.assertEqual(page.locator('.diagnostic-list').get_by_role('searchbox').count(), 0)
                 with page.expect_download() as download:
                     page.get_by_role('button', name='Exporter PDF').click()
                 pdf_path = output / 'rapport.pdf'
@@ -1030,7 +1408,6 @@ class BrowserTests(unittest.TestCase):
                 page.get_by_role('heading',name='Rapport d’analyse Alpha').wait_for()
                 page.goto(fallback.as_uri())
                 page.get_by_role('heading', name='Rapport d’analyse Alpha').wait_for()
-                page.locator('details[data-group] > summary').first.click()
                 self.assertTrue(page.locator('[data-navigate]').first.is_disabled())
                 page.locator('[data-open=measurements]').evaluate('(node) => node.open = true')
                 self.assertIn('35', page.locator('[data-open=measurements]').inner_text())

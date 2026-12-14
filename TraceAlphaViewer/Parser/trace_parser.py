@@ -20,7 +20,7 @@ from typing import Callable, Iterator, List, Optional
 from Models.dimension_check import dimension_finding_code, measurement_status_from_code
 from Models.measurement_identity import is_unknown_reference, record_identification, measurement_exclusion
 from Models.t5_ghosts import remember_deleted, advance_ghosts, reconcile_ghosts
-from Models.state import BoxInfo, MachineEvent, MachineState, box_color
+from Models.state import BoxInfo, MachineEvent, MachineState, _MachineStateForLoading, box_color
 from Parser.trace_source import canonical_lines
 
 # ── Regex d'en-tête de ligne ─────────────────────────────────────────────────
@@ -90,6 +90,11 @@ _T3_T4_FIN_IDB = re.compile(
     r"transfert T3->T4 termin.*?longueur=([\d,]+) mm.*?idB=(\d+)",
     re.IGNORECASE,
 )
+_T3_T4_REQUEST = re.compile(r"tT3/T4:\s+demande le transfert de T3->T4[^'\r\n]*'([^']*)'", re.I)
+_T3_T4_ABORT = re.compile(
+    r"tT3/T4:\s+(?:ERREUR-TRSF-T3-T4\b|(?:ERREUR|annulation)\s+(?:du\s+)?transfert\s+T3->T4\b)",
+    re.I,
+)
 _AJOUT_T5_ID = re.compile(
     r"AjoutBtT5\.idA(\d+)\.idB(-?\d+)", re.IGNORECASE
 )
@@ -149,6 +154,7 @@ _LINE_RULES = (
     (_RECH_INFOS, 'Rech. infos'), (_DB_INFO, '-->'),
     (_CB_IDENTIF, 'idcb'), (_CB2_NBOITE, 'idcb2:'),
     (_CB2_DIRECT_IDENTIF, 'idcb2:'), (_T3_T4_FIN_IDB, 'transfert t3->t4 termin'),
+    (_T3_T4_REQUEST, 'demande le transfert de t3->t4'), (_T3_T4_ABORT, 'tt3/t4:'),
     (_T4_T5_REQUEST, 'demande le transfert'), (_AJOUT_T5_ID, 'ajoutbtt5.'),
     (_T4_LENGTH_SUMMARY, 'longueur boite'), (_C1_SENSOR, 'capteurC1='),
     (_POUBELLE, 'flagpoubellepleine'), (_LZB, 'LzB'),
@@ -158,27 +164,43 @@ _LineMatches = namedtuple('_LineMatches', (
     'CUBESTOP_INFO CUBESTOP_MOVE CB_HIST T0 T1 T2 TEA TT3T4 TT4T5 T5 '
     'T5_WIDTH_C9_INVALID BOX_INIT_T5 BOX_CREATE BOX_REMOVE BOX_REMOVE2 BOX_REMOVE3 '
     'MAJ_T5_POS MAJ_T5_MESURE DEPL_T5 DEPL_T5_ACTIVE RECH_INFOS DB_INFO CB_IDENTIF '
-    'CB2_NBOITE CB2_DIRECT_IDENTIF T3_T4_FIN_IDB T4_T5_REQUEST AJOUT_T5_ID '
+    'CB2_NBOITE CB2_DIRECT_IDENTIF T3_T4_FIN_IDB T3_T4_REQUEST T3_T4_ABORT T4_T5_REQUEST AJOUT_T5_ID '
     'T4_LENGTH_SUMMARY C1_SENSOR POUBELLE LZB ERROR_WORD'))
 _EXACT_RULES = tuple((index, pattern, anchor) for index, (pattern, anchor) in enumerate(_LINE_RULES)
                      if not pattern.flags & re.IGNORECASE)
 _FOLDED_RULES = tuple((index, pattern, anchor) for index, (pattern, anchor) in enumerate(_LINE_RULES)
-                      if pattern.flags & re.IGNORECASE)
+                      if pattern.flags & re.IGNORECASE and pattern is not _ERROR_WORD)
+_EMPTY_MATCHES = _LineMatches._make((None,) * len(_LINE_RULES))
+
+
+def _trace_error_match(text, folded, unicode_case):
+    if (unicode_case or 'err' in folded or 'timeout' in folded or 'alarme' in folded
+            or 'defaut' in folded or 'défaut' in folded):
+        return _ERROR_WORD.search(text)
+    return None
 
 
 def _line_matches(text):
     """Decode les faits textuels seuls ; leurs effets restent sequentiels."""
-    matches = [None] * len(_LINE_RULES)
+    matches = None
     for index, pattern, anchor in _EXACT_RULES:
         if anchor in text and (match := pattern.search(text)):
+            if matches is None:
+                matches = list(_EMPTY_MATCHES)
             matches[index] = match
     folded = text.lower()
     # re.I reconnait aussi certaines lettres Unicode au-dela du latin-1 des traces.
     unicode_case = not text.isascii() and any(char in text for char in '\u0130\u0131\u017f\u212a')
     for index, pattern, anchor in _FOLDED_RULES:
         if (anchor in folded or unicode_case) and (match := pattern.search(text)):
+            if matches is None:
+                matches = list(_EMPTY_MATCHES)
             matches[index] = match
-    return _LineMatches._make(matches)
+    if match := _trace_error_match(text, folded, unicode_case):
+        if matches is None:
+            matches = list(_EMPTY_MATCHES)
+        matches[-1] = match
+    return _EMPTY_MATCHES if matches is None else _LineMatches._make(matches)
 
 
 def _ts(day: str, h: str, m: str, s: str, ds: str) -> float:
@@ -193,15 +215,8 @@ def _add_event(
     title: str,
     detail: str = "",
 ) -> None:
-    state.events.append(MachineEvent(
-        line_num=line_num,
-        timestamp=state.timestamp,
-        timestamp_str=state.timestamp_str,
-        severity=severity,
-        kind=kind,
-        title=title,
-        detail=detail,
-    ))
+    state.events.append(MachineEvent(line_num, state.timestamp, state.timestamp_str,
+                                     severity, kind, title, detail))
 
 
 def _is_unknown_ref(ref: str) -> bool:
@@ -341,7 +356,7 @@ def _clear_missing_active_t5(state: MachineState) -> None:
 
 def _set_t5_after_c9(state: MachineState, id_alpha: int) -> None:
     box = _find_t5_box(state, id_alpha=id_alpha)
-    if box:
+    if box and box.t5_after_c9 is not True:
         box.t5_after_c9 = True
 
 
@@ -356,11 +371,11 @@ def _box_label(box: Optional[BoxInfo]) -> str:
 def _ensure_reader_box(state: MachineState, reader: str, barcode: str = "") -> Optional[BoxInfo]:
     if reader == 'CB1':
         if state.box_in_EA is None:
-            state.box_in_EA = BoxInfo(color=box_color(barcode or '0'))
+            state.box_in_EA = state.box_type(color=box_color(barcode or '0'))
         return state.box_in_EA
     if reader == 'CB2':
         if state.box_on_T3 is None and state.C5 == 1:
-            state.box_on_T3 = BoxInfo(color=box_color(barcode or '0'))
+            state.box_on_T3 = state.box_type(color=box_color(barcode or '0'))
         return state.box_on_T3
     return None
 
@@ -373,9 +388,9 @@ def _track_motor_error(
     et: int,
     detail: str,
 ) -> None:
-    active_errors = ctx.setdefault('active_errors', {})
-    previous = active_errors.get(belt)
     if et < 0 and et != -1:
+        active_errors = ctx.setdefault('active_errors', {})
+        previous = active_errors.get(belt)
         if previous != et:
             active_errors[belt] = et
             last_error_ts = ctx.setdefault('last_error_ts', {})
@@ -389,7 +404,9 @@ def _track_motor_error(
                 f'{belt} en erreur eT:{et}', detail.strip()
             )
     else:
-        active_errors.pop(belt, None)
+        active_errors = ctx.get('active_errors')
+        if active_errors:
+            active_errors.pop(belt, None)
 
 
 def _track_signal_edges(state: MachineState, line_num: int, ctx: dict) -> None:
@@ -494,15 +511,20 @@ def _track_t4_cycle(state: MachineState, line_num: int, ctx: dict) -> None:
         )
 
 
-def _move_t3_box_to_t4_when_loaded(state: MachineState, line_num: int) -> None:
-    if state.box_on_T4 is not None or state.box_on_T3 is None:
+def _place_transfer_on_t4(state, box):
+    state.box_on_T4 = box
+    if state.box_on_T3 is box:
+        state.box_on_T3 = None
+
+
+def _move_t3_box_to_t4_when_loaded(state: MachineState, line_num: int, ctx: dict, c6_rising: bool) -> None:
+    pending = ctx.get('pending_t3_t4_box')
+    box = pending if pending is not None else state.box_on_T3
+    if state.box_on_T4 is not None or box is None or state.eT4 not in (41, 42, 43):
         return
-    if state.C5 != 0 or state.eT4 not in (41, 42, 43):
+    if not (pending is not None and c6_rising) and (state.C5 != 0 or state.pT4 <= 0):
         return
-    if state.pT4 <= 0:
-        return
-    state.box_on_T4 = state.box_on_T3
-    state.box_on_T3 = None
+    _place_transfer_on_t4(state, box)
     _add_event(
         state, line_num, 'info', 'TRANSFERT',
         f'T3->T4 en cours {_box_label(state.box_on_T4)}',
@@ -651,7 +673,7 @@ def _apply_t5_list_pack(state: MachineState, text: str, ctx: Optional[dict] = No
                 except ValueError:
                     t5_footprint = 0
                 break
-        box = BoxInfo(
+        box = state.box_type(
             barcode=bc,
             name=values[3],
             lot=values[8] if len(values) > 8 else '',
@@ -689,19 +711,241 @@ def _apply_t5_list_pack(state: MachineState, text: str, ctx: Optional[dict] = No
     return False
 
 
-def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=None) -> None:
+def _apply_t0(state, values, text, ctx, line_num, check_signals=False):
+    changed = check_signals and state.C0 != values[2]
+    state.state_T0, state.eT0, state.C0 = values
+    _track_motor_error(state, line_num, ctx, 'T0', state.eT0, text)
+    _track_belt_task_edge(state, line_num, ctx, 'T0', state.eT0, state.state_T0)
+    return changed
+
+
+def _apply_t1(state, values, text, ctx, line_num, _check_signals=False):
+    state.state_T1, state.eT1 = values
+    _track_motor_error(state, line_num, ctx, 'T1', state.eT1, text)
+    _track_belt_task_edge(state, line_num, ctx, 'T1', state.eT1, state.state_T1)
+    return False
+
+
+def _apply_t2(state, values, text, ctx, line_num, check_signals=False):
+    changed = check_signals and (state.C2 != values[3] or state.C3 != values[4] or state.C4 != values[5])
+    state.state_T2, state.eT2, et3, state.C2, state.C3, state.C4 = values
+    if et3 is not None:
+        state.eT3 = et3
+    _track_motor_error(state, line_num, ctx, 'T2', state.eT2, text)
+    if et3 is not None:
+        _track_motor_error(state, line_num, ctx, 'T3', state.eT3, text)
+    _track_belt_task_edge(state, line_num, ctx, 'T2', state.eT2, state.state_T2)
+    return changed
+
+
+def _apply_tea(state, values, text, ctx, line_num, check_signals=False):
+    changed = check_signals and (state.C4 != values[1] or state.C5 != values[2])
+    state.state_tEA_T3, state.C4, state.C5, state.fgBfinT3, state.eT3, state.pT3 = values
+    _track_motor_error(state, line_num, ctx, 'T3', state.eT3, text)
+    return changed
+
+
+def _apply_tt3t4(state, values, text, ctx, line_num, check_signals=False):
+    c6_rising = state.C6 == 0 and values[3] == 1
+    changed = check_signals and (
+        state.C6 != values[3] or (values[2] is not None and state.C5 != values[2]))
+    state.state_tT3_T4, state.eT4, c5, state.C6, state.pT3, new_pT4, length = values
+    if c5 is not None:
+        state.C5 = c5
+    _update_t4_direction(state, new_pT4, ctx)
+    state.pT4 = new_pT4
+    state.LgBtT4 = length
+    _track_motor_error(state, line_num, ctx, 'T4', state.eT4, text)
+    if state.state_tT3_T4 == 'ERREUR-TRSF-T3-T4':
+        ctx.pop('pending_t3_t4_box', None)
+    else:
+        _move_t3_box_to_t4_when_loaded(state, line_num, ctx, c6_rising)
+    _track_t4_cycle(state, line_num, ctx)
+    return changed
+
+
+def _apply_tt4t5(state, values, text, ctx, line_num, check_signals=False):
+    changed = check_signals and state.C6 != values[1]
+    state.state_tT4_T5, state.C6, state.fgBfinT4, new_pT4 = values
+    _update_t4_direction(state, new_pT4, ctx)
+    state.pT4 = new_pT4
+    return changed
+
+
+def _apply_t5(state, values, text, ctx, line_num, check_signals=False):
+    changed = check_signals and state.C9 != values[3]
+    state.state_T5, state.eT5, state.larg_T5, state.C9, new_pT5, use_o, use_a = values
+    if state.C9 and state.t5_active_id_alpha:
+        _set_t5_after_c9(state, state.t5_active_id_alpha)
+    previous_pT5 = ctx.get('last_pT5')
+    if abs(state.eT5) <= 2 or state.eT5 in (5, 51):
+        state.t5_direction = 0
+    elif previous_pT5 is not None and new_pT5 != previous_pT5:
+        delta = new_pT5 - previous_pT5
+        state.t5_direction = -1 if delta > 0 else 1
+        ctx['last_t5_direction'] = state.t5_direction
+    else:
+        state.t5_direction = int(ctx.get('last_t5_direction') or 0)
+    state.pT5 = new_pT5
+    if previous_pT5 is not None and state.t5_ghost_boxes:
+        advance_ghosts(state, new_pT5 - previous_pT5)
+    _update_t5_visual_offset(state, new_pT5, ctx)
+    ctx['last_pT5'] = new_pT5
+    state.eT5useO = use_o
+    state.eT5useA = use_a
+    _track_motor_error(state, line_num, ctx, 'T5', state.eT5, text)
+    return changed
+
+
+# Les lignes d'état ordinaires suivent un format complet et sans événements annexes.
+# Toute variante continue dans le dispatch général, y compris les messages composites.
+_STATE_TOKEN = r'([A-Za-z0-9_/-]+(?:\(\d+\))?)'
+_FAST_T5 = re.compile(
+    r'T5:\s+' + _STATE_TOKEN +
+    r'\s+eT5=(-?\d+)\s+larg:(-?\d+)\s+C9:(\d+)\s+LzB:-?\d+\s+pT5:(-?\d+)'
+    r'(?:\s+pDB:-?\d+\s+larg:-?\d+)?\s+eT5useO:(\d+)\s+eT5useA:(\d+)\s*')
+_T0_T1_LABEL = (r'(?:\s+(?:rech\. boite sur T\d|fin rech\. sur T\d|attend plus de boite sur C\d|'
+                r'avance la boite sur T\d \(\d+s\)) \.\.\.)?')
+_TEA_FIELDS = (r'(?:\s+IdCB1:[A-Za-z0-9_./-]+)?'
+               r'(?:\s+Pt:-?\d+(?:[.,]\d+)?\s+Pb:-?\d+(?:[.,]\d+)?)?')
+
+
+def _ordinary_pattern(pattern, suffix=''):
+    return re.compile(pattern.pattern.replace(r'(\S+)', _STATE_TOKEN, 1)
+                      .replace(r'(?:\s+IdCB1:(\S+))?', '') + suffix + r'\s*')
+
+
+_FAST_STATUS = {
+    'T0:': (_ordinary_pattern(_T0, _T0_T1_LABEL), _apply_t0),
+    'T1:': (_ordinary_pattern(_T1, _T0_T1_LABEL), _apply_t1),
+    'T2:': (_ordinary_pattern(_T2), _apply_t2),
+    'tEA-T3:': (_ordinary_pattern(_TEA, _TEA_FIELDS), _apply_tea),
+    'tT3/T4:': (_ordinary_pattern(_TT3T4), _apply_tt3t4),
+    'tT4*T5:': (_ordinary_pattern(_TT4T5), _apply_tt4t5),
+    'T5:': (_FAST_T5, _apply_t5),
+}
+
+
+def _status_values(groups, handler):
+    if handler is _apply_tea:
+        groups = groups[:6]
+    if handler is _apply_tt3t4:
+        return (groups[0], *(int(value) if value is not None else None for value in groups[1:-1]),
+                float(groups[-1].replace(',', '.')))
+    if handler is _apply_t2:
+        return (groups[0], *(int(value) if value is not None else None for value in groups[1:]))
+    return (groups[0], *map(int, groups[1:]))
+
+
+def _ordinary_status(text):
+    rule = _FAST_STATUS.get(text[:text.find(':') + 1])
+    if rule is None:
+        return None
+    pattern, handler = rule
+    match = pattern.fullmatch(text)
+    if match is None:
+        return None
+    height = int(_LZB.search(text)[1]) if handler is _apply_t5 else None
+    error = _trace_error_match(text, text.lower(), not text.isascii()) is not None
+    return (handler, _status_values(match.groups(), handler), height, text.rstrip(),
+            'BOITE-LOAD' in text, error, 'IdCB1:' in text)
+
+
+def _finish_update(state, line_num, ctx):
+    if state.t5_active_id_alpha:
+        _clear_missing_active_t5(state)
+    if state.t5_ghost_boxes:
+        reconcile_ghosts(state)
+    _track_signal_edges(state, line_num, ctx)
+
+
+def _record_trace_error(state, text, ctx, line_num):
+    seen_error_lines = ctx.setdefault('seen_error_lines', set())
+    if line_num not in seen_error_lines:
+        seen_error_lines.add(line_num)
+        _add_event(state, line_num, 'warning', 'TRACE', 'Message erreur trace', text.strip())
+
+
+def _apply_ordinary_status(state, text, ctx, line_num, status, stream_ordered=False):
+    handler, values, height, _, loaded, error, reader_cb1 = status
+    if reader_cb1:
+        ctx['last_reader'] = 'CB1'
+    changed = handler(state, values, text, ctx, line_num, stream_ordered)
+    if loaded and state.box_in_EA is None:
+        state.box_in_EA = state.box_type(color=box_color('0'))
+    if height is not None:
+        state.lzb = height
+    if error:
+        _record_trace_error(state, text, ctx, line_num)
+    if stream_ordered:
+        if changed or 'last_sensors' not in ctx:
+            _track_signal_edges(state, line_num, ctx)
+    else:
+        _finish_update(state, line_num, ctx)
+
+
+_RESTART, _T5_LIST, _LOAD_BOX, _EA_TRANSFER_DONE, _T5_ARRIVAL = (1, 2, 4, 8, 16)
+
+
+def _line_effects(text):
+    # Ces messages ont des effets même sans résultat dans les regex de _LINE_RULES.
+    flags = 0
+    if 'version logiciel VBalpha:' in text:
+        flags |= _RESTART
+    if 'ALPHA:T5-LIST-PACK' in text:
+        flags |= _T5_LIST
+    if 'T2: une boite est charg' in text or 'BOITE-LOAD' in text:
+        flags |= _LOAD_BOX
+    if 'le transfert (EA->T3) est termin' in text:
+        flags |= _EA_TRANSFER_DONE
+    if 'la boite est rendu (physiquement) sur T5' in text:
+        flags |= _T5_ARRIVAL
+    reader = 'CB2' if 'idCB2:' in text or 'CB2:' in text else (
+        'CB1' if 'idCB1:' in text or 'CB1:' in text else '')
+    return flags, reader
+
+
+_TRACE_KEYWORDS = ('T0:', 'T1:', 'T2:', 'tEA-T3', 'tT3/T4', 'tT4*T5',
+                   'T5:', 'BdD:', 'sur T5', 'Rech.', '-->', 'idCB1', 'idCB2', 'CB1:', 'CB2:',
+                   'boite est charg', 'BOITE-LOAD', 'EA->T3', 'rendu',
+                   'supp.', 'suppression', 'Suppr.', 'D\xe9place', 'MAJ (BUTEE', 'MAJ (APRES',
+                   'ALPHA:T5-LIST-PACK', 'Cr\xe9ation', 'AjoutBtT5', 'DeplBtSurT5', 'capteurC1',
+                   'FlagPoubelle', 'LzB', 'longueur boite', 'mesure de longueur', 'tassement',
+                   'diffT4', 'CubeStop', 'version logiciel VBalpha:')
+_STATUS_PREFIXES = tuple(_FAST_STATUS)
+_UNKNOWN_LINE, _KNOWN_LINE, _STATUS_LINE, _GENERAL_LINE = (0, 1, 2, 3)
+
+
+def _decode_line(text):
+    if text.startswith(_STATUS_PREFIXES):
+        status = _ordinary_status(text)
+        if status is not None:
+            return status[3], _STATUS_LINE, status
+
+    raw = text.rstrip()
+    for keyword in _TRACE_KEYWORDS:
+        if keyword in text:
+            effects = _line_effects(text)
+            matches = _line_matches(text)
+            if effects[0] or effects[1] or matches is not _EMPTY_MATCHES:
+                return raw, _GENERAL_LINE, (matches, effects)
+            return raw, _KNOWN_LINE, None
+    return raw, _UNKNOWN_LINE, None
+
+
+def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=None, effects=None) -> None:
     """Applique une ligne de texte sur l'etat courant."""
     if matches is None:
         matches = _line_matches(text)
-    if 'version logiciel VBalpha:' in text:
+    flags, reader = effects if effects is not None else _line_effects(text)
+    if flags & _RESTART:
         for key in ('pending_t5_creation_box', 'pending_t4_length_transfer',
-                    'pending_t4_length_idb', 'pending_t4_length_ida', 't4_t5_requested_ref'):
+                    'pending_t4_length_idb', 'pending_t4_length_ida', 't4_t5_requested_ref',
+                    'pending_t3_t4_box'):
             ctx.pop(key, None)
 
-    if 'idCB2:' in text or 'CB2:' in text:
-        ctx['last_reader'] = 'CB2'
-    elif 'idCB1:' in text or 'CB1:' in text:
-        ctx['last_reader'] = 'CB1'
+    if reader:
+        ctx['last_reader'] = reader
 
     mo = matches.CUBESTOP_INFO
     if mo:
@@ -741,106 +985,23 @@ def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=No
                     f'Lecture CB2 sans boite T3 ({code_count} code)', f'C5:{state.C5}'
                 )
 
-    if 'ALPHA:T5-LIST-PACK' in text:
+    if flags & _T5_LIST:
         _apply_t5_list_pack(state, text, ctx)
 
-    # T0
-    mo = matches.T0
-    if mo:
-        state.state_T0 = mo.group(1)
-        state.eT0 = int(mo.group(2))
-        state.C0 = int(mo.group(3))
-        _track_motor_error(state, line_num, ctx, 'T0', state.eT0, text)
-        _track_belt_task_edge(state, line_num, ctx, 'T0', state.eT0, state.state_T0)
-
-    # T1
-    mo = matches.T1
-    if mo:
-        state.state_T1 = mo.group(1)
-        state.eT1 = int(mo.group(2))
-        _track_motor_error(state, line_num, ctx, 'T1', state.eT1, text)
-        _track_belt_task_edge(state, line_num, ctx, 'T1', state.eT1, state.state_T1)
-
-    # T2
-    mo = matches.T2
-    if mo:
-        state.state_T2 = mo.group(1)
-        state.eT2 = int(mo.group(2))
-        if mo.group(3) is not None:
-            state.eT3 = int(mo.group(3))
-        state.C2 = int(mo.group(4))
-        state.C3 = int(mo.group(5))
-        state.C4 = int(mo.group(6))
-        _track_motor_error(state, line_num, ctx, 'T2', state.eT2, text)
-        if mo.group(3) is not None:
-            _track_motor_error(state, line_num, ctx, 'T3', state.eT3, text)
-        _track_belt_task_edge(state, line_num, ctx, 'T2', state.eT2, state.state_T2)
-
-    # tEA-T3
-    mo = matches.TEA
-    if mo:
-        state.state_tEA_T3 = mo.group(1)
-        state.C4 = int(mo.group(2))
-        state.C5 = int(mo.group(3))
-        state.fgBfinT3 = int(mo.group(4))
-        state.eT3 = int(mo.group(5))
-        state.pT3 = int(mo.group(6))
-        _track_motor_error(state, line_num, ctx, 'T3', state.eT3, text)
-
-    # tT3/T4
-    mo = matches.TT3T4
-    if mo:
-        state.state_tT3_T4 = mo.group(1)
-        state.eT4 = int(mo.group(2))
-        if mo.group(3) is not None:
-            state.C5 = int(mo.group(3))
-        state.C6 = int(mo.group(4))
-        state.pT3 = int(mo.group(5))
-        new_pT4 = int(mo.group(6))
-        _update_t4_direction(state, new_pT4, ctx)
-        state.pT4 = new_pT4
-        state.LgBtT4 = float(mo.group(7).replace(',', '.'))
-        _track_motor_error(state, line_num, ctx, 'T4', state.eT4, text)
-        _move_t3_box_to_t4_when_loaded(state, line_num)
-        _track_t4_cycle(state, line_num, ctx)
-
-    # tT4*T5
-    mo = matches.TT4T5
-    if mo:
-        state.state_tT4_T5 = mo.group(1)
-        state.C6 = int(mo.group(2))
-        state.fgBfinT4 = int(mo.group(3))
-        new_pT4 = int(mo.group(4))
-        _update_t4_direction(state, new_pT4, ctx)
-        state.pT4 = new_pT4
-
-    # T5
-    mo = matches.T5
-    if mo:
-        state.state_T5 = mo.group(1)
-        state.eT5 = int(mo.group(2))
-        state.larg_T5 = int(mo.group(3))
-        state.C9 = int(mo.group(4))
-        if state.C9 and state.t5_active_id_alpha:
-            _set_t5_after_c9(state, state.t5_active_id_alpha)
-        new_pT5 = int(mo.group(5))
-        previous_pT5 = ctx.get('last_pT5')
-        if abs(state.eT5) <= 2 or state.eT5 in (5, 51):
-            state.t5_direction = 0
-        elif previous_pT5 is not None and new_pT5 != previous_pT5:
-            delta = new_pT5 - previous_pT5
-            state.t5_direction = -1 if delta > 0 else 1
-            ctx['last_t5_direction'] = state.t5_direction
-        else:
-            state.t5_direction = int(ctx.get('last_t5_direction') or 0)
-        state.pT5 = new_pT5
-        if previous_pT5 is not None:
-            advance_ghosts(state, new_pT5 - previous_pT5)
-        _update_t5_visual_offset(state, new_pT5, ctx)
-        ctx['last_pT5'] = new_pT5
-        state.eT5useO = int(mo.group(6))
-        state.eT5useA = int(mo.group(7))
-        _track_motor_error(state, line_num, ctx, 'T5', state.eT5, text)
+    if mo := matches.T0:
+        _apply_t0(state, _status_values(mo.groups(), _apply_t0), text, ctx, line_num)
+    if mo := matches.T1:
+        _apply_t1(state, _status_values(mo.groups(), _apply_t1), text, ctx, line_num)
+    if mo := matches.T2:
+        _apply_t2(state, _status_values(mo.groups(), _apply_t2), text, ctx, line_num)
+    if mo := matches.TEA:
+        _apply_tea(state, _status_values(mo.groups(), _apply_tea), text, ctx, line_num)
+    if mo := matches.TT3T4:
+        _apply_tt3t4(state, _status_values(mo.groups(), _apply_tt3t4), text, ctx, line_num)
+    if mo := matches.TT4T5:
+        _apply_tt4t5(state, _status_values(mo.groups(), _apply_tt4t5), text, ctx, line_num)
+    if mo := matches.T5:
+        _apply_t5(state, _status_values(mo.groups(), _apply_t5), text, ctx, line_num)
 
     if matches.T5_WIDTH_C9_INVALID:
         box = (
@@ -861,7 +1022,7 @@ def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=No
         bc, name, lot, x = mo.group(1), mo.group(2), mo.group(3), int(mo.group(4))
         if not any(b.barcode == bc for b in state.boxes_on_T5):
             state.boxes_on_T5.append(
-                BoxInfo(
+                state.box_type(
                     barcode=bc, name=name, lot=lot, x_pos=x,
                     t5_visual_x_pos=x, color=box_color(bc)
                 )
@@ -885,7 +1046,7 @@ def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=No
             if any(item is pending for item in state.boxes_on_T5):
                 box = pending
         if box is None:
-            box = BoxInfo()
+            box = state.box_type()
             state.boxes_on_T5.append(box)
         _apply_identity(box, bc, name=name, dims=(w, hh, lg), line_num=line_num, identity_source='BdD creation')
         if not box.t5_entry_aligned:
@@ -990,7 +1151,7 @@ def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=No
                 b.height_mm = h
         else:
             # Boîte pas encore suivie (ex: arrivée non capturée) — on la crée
-            state.boxes_on_T5.append(BoxInfo(
+            state.boxes_on_T5.append(state.box_type(
                 barcode=bc, id_alpha=id_a, x_pos=x,
                 t5_visual_x_pos=x,
                 id_b=id_b, height_mm=h, measured_t5_height_mm=h, measured_height_line=line_num,
@@ -1040,7 +1201,7 @@ def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=No
             _classify_alpha_measurement(b)
         else:
             bdd_w, bdd_h, bdd_l = bdd_dims or (0, 0, 0)
-            b = BoxInfo(
+            b = state.box_type(
                 barcode=bc, id_alpha=id_a, x_pos=x,
                 id_b=id_b,
                 width_mm=width, height_mm=height, length_mm=length,
@@ -1180,12 +1341,12 @@ def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=No
             )
 
     # ── Boîte chargée sur T2 ─────────────────────────────────────────────────
-    if 'T2: une boite est charg' in text or 'BOITE-LOAD' in text:
+    if flags & _LOAD_BOX:
         if state.box_in_EA is None:
-            state.box_in_EA = BoxInfo(color=box_color('0'))
+            state.box_in_EA = state.box_type(color=box_color('0'))
 
     # ── Transfert EA → T3 terminé : boîte passe de EA vers T3/T4 ───────────
-    if 'le transfert (EA->T3) est termin' in text:
+    if flags & _EA_TRANSFER_DONE:
         if state.box_in_EA:
             state.box_on_T3 = state.box_in_EA
             _add_event(
@@ -1194,18 +1355,26 @@ def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=No
             )
         state.box_in_EA = None
 
+    request = matches.T3_T4_REQUEST
+    if request:
+        ctx.pop('pending_t3_t4_box', None)
+        current = state.box_on_T3
+        reference = request[1]
+        if current is not None and reference and reference in (current.barcode, current.source_ref):
+            ctx['pending_t3_t4_box'] = current
+    if matches.T3_T4_ABORT:
+        ctx.pop('pending_t3_t4_box', None)
+
     mo = matches.T3_T4_FIN_IDB
     if mo:
         length = float(mo.group(1).replace(',', '.'))
         id_b = int(mo.group(2))
-        if state.box_on_T4 is None and state.box_on_T3 is None:
-            state.box_on_T3 = ctx.get('idb_to_box', {}).get(id_b)
-        if state.box_on_T4 is None and state.box_on_T3:
-            if length > 0:
-                state.box_on_T3.length_mm = int(round(length))
-            state.box_on_T4 = state.box_on_T3
-            state.box_on_T3 = None
-        if state.box_on_T4:
+        pending = ctx.pop('pending_t3_t4_box', None)
+        if state.box_on_T4 is None:
+            box = pending or state.box_on_T3 or ctx.get('idb_to_box', {}).get(id_b)
+            if box is not None:
+                _place_transfer_on_t4(state, box)
+        if state.box_on_T4 and (pending is None or state.box_on_T4 is pending):
             state.box_on_T4.id_b = id_b
             if length > 0:
                 state.box_on_T4.length_mm = int(round(length))
@@ -1221,13 +1390,13 @@ def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=No
     if request:
         ctx['t4_t5_requested_ref'] = request[1]
 
-    if 'la boite est rendu (physiquement) sur T5' in text:
+    if flags & _T5_ARRIVAL:
         ctx.pop('pending_t5_creation_box', None)
         ctx.pop('pending_t4_length_transfer', None)
         reference = ctx.pop('t4_t5_requested_ref', None)
         if reference == '' and state.box_on_T4 is not None and state.box_on_T4.barcode:
             # Un transfert explicitement anonyme n'herite pas d'un ancien produit.
-            state.box_on_T4 = BoxInfo()
+            state.box_on_T4 = state.box_type()
         bc = state.box_on_T4.barcode if state.box_on_T4 else ''
         id_b = state.box_on_T4.id_b if state.box_on_T4 else 0
         ctx['last_t5_transfer_idb'] = id_b
@@ -1238,7 +1407,7 @@ def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=No
             # Évite le doublon si la boîte est déjà dans la liste
             box = _find_t5_box(state, id_b=b.id_b)
             if box is None:
-                box = BoxInfo(
+                box = state.box_type(
                     barcode=b.barcode, source_ref=b.source_ref, name=b.name, lot=b.lot,
                     length_mm=b.length_mm, width_mm=b.width_mm, height_mm=b.height_mm,
                     bdd_width_mm=b.bdd_width_mm,
@@ -1331,14 +1500,9 @@ def _update(state: MachineState, text: str, ctx: dict, line_num: int, matches=No
         state.lzb = int(mo.group(1))
 
     if matches.ERROR_WORD:
-        seen_error_lines = ctx.setdefault('seen_error_lines', set())
-        if line_num not in seen_error_lines:
-            seen_error_lines.add(line_num)
-            _add_event(state, line_num, 'warning', 'TRACE', 'Message erreur trace', text.strip())
+        _record_trace_error(state, text, ctx, line_num)
 
-    _clear_missing_active_t5(state)
-    reconcile_ghosts(state)
-    _track_signal_edges(state, line_num, ctx)
+    _finish_update(state, line_num, ctx)
 
 
 # ── Détection de changements significatifs ────────────────────────────────────
@@ -1413,11 +1577,55 @@ def _is_significant(prev: MachineState, curr: MachineState) -> bool:
 
 
 # ── Fonction principale ───────────────────────────────────────────────────────
+def timestamped_lines(filepath, progress_cb=None, total=0, source_metadata_output=None):
+    """Horodatages et lignes canoniques communs au parser et aux diagnostics texte."""
+    chunk = 1024 * 1024
+    next_progress = chunk
+    previous_clock = previous_fraction = None
+    prefix = ''
+    prefix_end = 0
+    with closing(canonical_lines(filepath, source_metadata_output)) as source:
+        for file_line, raw, position in source:
+            if progress_cb and position >= next_progress:
+                progress_cb(position, total)
+                next_progress = (position // chunk + 1) * chunk
+
+            if prefix and raw.startswith(prefix) and len(raw) > prefix_end + 2 and (
+                    '0' <= raw[prefix_end] <= '9' and raw[prefix_end + 1] == ' '
+                    and not raw[prefix_end + 2].isspace()):
+                ds = raw[prefix_end]
+                text = raw[prefix_end + 2:]
+            else:
+                if '|' not in raw:
+                    continue
+                mo = _HDR.search(raw)
+                if not mo:
+                    continue
+                day, h, m, s, ds, text = mo.groups()
+                clock = (day, h, m, s)
+                if clock != previous_clock:
+                    # La base entière et le libellé restent communs à cette seconde.
+                    clock_base = int(day) * 86400 + int(h) * 3600 + int(m) * 60 + int(s)
+                    ts_str = f"{h}:{m}:{s}"
+                    previous_clock = clock
+                    previous_fraction = None
+                # Le raccourci exige un en-tête ancré et la même seconde littérale.
+                prefix_end = mo.start(5)
+                prefix = raw[:prefix_end] if mo.start() == 0 else ''
+            if ds != previous_fraction:
+                ts = clock_base + int(ds) * 0.1
+                previous_fraction = ds
+
+            yield file_line, ts, ts_str, text
+
+
 def iter_frames(
     filepath: str,
     progress_cb: Optional[Callable[[int, int], None]] = None,
     min_dt: float = 2.0,
     source_metadata_output: Optional[dict] = None,
+    *,
+    _borrow_for_loading: bool = False,
 ) -> Iterator[MachineState]:
     """
     Parse un fichier .old en produisant des snapshots independants.
@@ -1428,64 +1636,22 @@ def iter_frames(
     progress_cb(done_bytes, total_bytes) est appelé périodiquement.
     source_metadata_output reçoit les plages copiées et leurs lignes originales.
     """
+    if _borrow_for_loading and min_dt > 0:
+        raise ValueError('Le flux interne du chargement doit conserver chaque horodatage')
     total = os.path.getsize(filepath)
-    done  = 0
-    chunk = 1024 * 1024   # callback tous les 1 Mo
 
-    current       = MachineState()
+    current       = _MachineStateForLoading() if _borrow_for_loading else MachineState()
     prev_saved:    Optional[MachineState] = None
     current_ts:    Optional[float] = None
     first_ts:      Optional[float] = None
     last_saved_ts: float = -999.0
     ctx: dict     = {}
 
-    # Mots-clés rapides pour pré-filtrer les lignes utiles
-    KEYWORDS = ('T0:', 'T1:', 'T2:', 'tEA-T3', 'tT3/T4', 'tT4*T5',
-                'T5:', 'BdD:', 'sur T5', 'Rech.', '-->', 'idCB1', 'idCB2', 'CB1:', 'CB2:',
-                'boite est charg', 'BOITE-LOAD', 'EA->T3', 'rendu',
-                'supp.', 'suppression', 'Suppr.', 'D\xe9place', 'MAJ (BUTEE', 'MAJ (APRES',
-                'ALPHA:T5-LIST-PACK', 'Cr\xe9ation',
-                'AjoutBtT5', 'DeplBtSurT5', 'capteurC1', 'FlagPoubelle', 'LzB', 'longueur boite',
-                'mesure de longueur', 'tassement', 'diffT4', 'CubeStop', 'version logiciel VBalpha:')
+    # Les décisions mises en cache ne dépendent que du texte, jamais de la machine.
+    decode = lru_cache(maxsize=16384)(_decode_line)
 
-    @lru_cache(maxsize=2048)
-    def is_known_text(text: str) -> bool:
-        # Ce cache propre au fichier ne contient aucun etat de la machine.
-        for keyword in KEYWORDS:
-            if keyword in text:
-                return True
-        return False
-
-    line_matches = lru_cache(maxsize=2048)(_line_matches)
-
-    file_line = 0
-    previous_clock = previous_fraction = None
-    with closing(canonical_lines(filepath, source_metadata_output)) as source:
-        for file_line, raw, position in source:
-            previous_done = done
-            done = position
-            if progress_cb and done // chunk != previous_done // chunk:
-                progress_cb(done, total)
-
-            # Pré-filtre ultra-rapide : cherche '|' (séparateur timestamp)
-            if '|' not in raw:
-                continue
-
-            mo = _HDR.search(raw)
-            if not mo:
-                continue
-
-            day, h, m, s, ds, text = mo.groups()
-            clock = (day, h, m, s)
-            if clock != previous_clock:
-                # La base entiere et le libelle restent communs a cette seconde.
-                clock_base = int(day) * 86400 + int(h) * 3600 + int(m) * 60 + int(s)
-                ts_str = f"{h}:{m}:{s}"
-                previous_clock = clock
-                previous_fraction = None
-            if ds != previous_fraction:
-                ts = clock_base + int(ds) * 0.1
-                previous_fraction = ds
+    with closing(timestamped_lines(filepath, progress_cb, total, source_metadata_output)) as source:
+        for file_line, ts, ts_str, text in source:
 
             if first_ts is None:
                 first_ts          = ts
@@ -1497,7 +1663,10 @@ def iter_frames(
             if ts != current_ts:
                 # -- Sauvegarde conditionnelle du frame courant ---------------
                 dt = current.timestamp - last_saved_ts
-                if prev_saved is None:
+                if _borrow_for_loading:
+                    # Le worker projette et sérialise cette vue avant de demander la suivante.
+                    yield current
+                elif prev_saved is None:
                     prev_saved    = current.deep_copy()
                     last_saved_ts = current.timestamp
                     yield prev_saved
@@ -1514,14 +1683,19 @@ def iter_frames(
                 current.events        = []
                 current_ts = ts
 
-            is_known = is_known_text(text)
-            current.raw_lines.append((file_line, text.rstrip(), is_known))
-            if is_known:
-                _update(current, text, ctx, file_line, line_matches(text))
+            raw, kind, details = decode(text)
+            current.raw_lines.append((file_line, raw, kind != _UNKNOWN_LINE))
+            if kind == _STATUS_LINE:
+                # Les états ordinaires ne modifient aucune identité T5.
+                _apply_ordinary_status(current, text, ctx, file_line, details, True)
+            elif kind == _GENERAL_LINE:
+                _update(current, text, ctx, file_line, details[0], details[1])
+            elif kind == _KNOWN_LINE and 'last_sensors' not in ctx:
+                _track_signal_edges(current, file_line, ctx)
 
     # Dernier frame
     if current_ts is not None:
-        yield current.deep_copy()
+        yield current if _borrow_for_loading else current.deep_copy()
 
     if progress_cb:
         progress_cb(total, total)

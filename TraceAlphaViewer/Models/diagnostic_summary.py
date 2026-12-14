@@ -64,6 +64,8 @@ def repeated_fault_severity(group):
 
 def normalize_summary_incidents(incidents, analyzed_files=None):
     """Ne modifie pas les incidents d'origine ni les limites des segments."""
+    from Models.t5_removal_analysis import normalize_removals
+    incidents = normalize_removals(incidents)
     from Models.trace_observations import observation_metric_text
     result, t4 = [], []
     for incident in incidents:
@@ -115,5 +117,5 @@ def normalize_summary_incidents(incidents, analyzed_files=None):
         summary=t4_metric_text(metrics, count), symptom=T4_SYMPTOM,
         checks=[T4_CHECK, T4_EXPLANATION],
         event_lines=[line for row in segments for line in row['event_lines']],
-        examples=[sample for row in segments for sample in row['examples'][:10]]))
+        examples=[sample for row in segments for sample in sorted(row['examples'], key=lambda proof: proof['line'], reverse=True)[:10]]))
     return result

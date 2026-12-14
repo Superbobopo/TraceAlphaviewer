@@ -15,14 +15,11 @@ def canonical_lines(filepath, metadata=None):
     line = 0
     position = 0
     with open(filepath, 'rb') as source, open(filepath, 'rb') as previous:
-        while True:
+        for raw in source:
             offset = position
-            raw = source.readline()
-            if not raw:
-                break
             position += len(raw)
             line += 1
-            if _OPENING.search(raw):
+            if b'OUVERTURE DE LA TRACE' in raw and _OPENING.search(raw):
                 resume = position
                 for old_offset, old_line in openings.get(raw, []):
                     previous.seek(old_offset)

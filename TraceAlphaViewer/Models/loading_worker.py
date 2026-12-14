@@ -6,7 +6,7 @@ import pickle
 import os
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack
 
 from Models.diagnostic import build_diagnostics
 from Models.folder_report import _collect_events, find_trace_files
@@ -19,6 +19,25 @@ from Models.list_navigation import LineIndex, prepare_navigation
 from Models.segment_collector import SegmentCollector
 from Models.loading_progress import ProgressEmitter
 from Models.worker_gc import loading_collections
+
+
+def _send_entry(send, entry, frames, events, diagnostics, references, *, stored_entry=False):
+    counts = {'frames': frames, 'events': len(events), 'diagnostics': len(diagnostics), 'references': len(references)}
+    if stored_entry:
+        directory = Path(entry['store'])
+        temporary = directory / 'entry.tmp'
+        with temporary.open('wb') as output:
+            pickle.dump((entry, diagnostics, references, counts), output, protocol=pickle.HIGHEST_PROTOCOL)
+        temporary.replace(directory / 'entry.pkl')
+        send('stored_entry', str(directory))
+        return
+    send('entry', entry)
+    for start in range(0, len(events), 4096):
+        send('events', events[start:start + 4096])
+    for key, items in (('diagnostics', diagnostics), ('references', references)):
+        for start in range(0, len(items), 500):
+            send(key, items[start:start + 500])
+    send('entry_done', counts)
 
 
 def run(request, send):
@@ -34,18 +53,43 @@ def _run(request, send):
         path = Path(request['report']).resolve()
         if not path.is_relative_to(Path(request['session']).resolve()):
             raise ValueError('Rapport hors de la session')
-        send('result', str(retain_prepared_report(path)))
+        send('result', str(retain_prepared_report(path, root=request.get('output_dir'))))
         send('done', {})
         return
     if mode == 'diagnostic_family':
-        from Models.diagnostic_parallel import analyze_family, read_projection
+        from Models.diagnostic_parallel import analyze_family, read_projection, read_text_projection
         started = time.perf_counter()
-        origin, lines = read_projection(request['projection'])
+        claim_directory = None
+        if 'trace_source' in request:
+            filepath, size, modified = request['trace_source']
+            path = Path(filepath)
+            before = path.stat()
+            if (before.st_size, before.st_mtime_ns) != (size, modified):
+                raise OSError('La trace a changé avant la lecture des diagnostics')
+            origin, lines = request['trace_origin'], read_text_projection(filepath)
+            after = path.stat()
+            if (after.st_size, after.st_mtime_ns) != (size, modified):
+                raise OSError('La trace a changé pendant la lecture des diagnostics')
+            claim_directory = Path(request['session'])
+        else:
+            origin, lines = read_projection(request['projection'])
         loaded = time.perf_counter()
-        result = analyze_family(request['family'], lines, origin)
-        send('family_result', result)
+        result = analyze_family(request['family'], lines, origin, claim_directory=claim_directory)
+        computed = time.perf_counter()
+        if request.get('family_output'):
+            destination = Path(request['family_output']).resolve()
+            if not destination.is_relative_to(Path(request['session']).resolve()):
+                raise OSError('Résultats diagnostiques hors de la session active')
+            temporary = destination.with_suffix('.tmp')
+            with temporary.open('wb') as output:
+                pickle.dump(result, output, protocol=pickle.HIGHEST_PROTOCOL)
+            temporary.replace(destination)
+            send('stored_family_result', None)
+        else:
+            send('family_result', result)
         send('done', {'timings': {'lecture_projection': loaded - started,
-                                 'calcul': time.perf_counter() - loaded}})
+                                 'calcul': computed - loaded,
+                                 'transmission': time.perf_counter() - computed}})
         return
     if mode == 'segment_analysis':
         from Models.group_analysis import analyze_segment
@@ -94,9 +138,14 @@ def _run(request, send):
                 send('result', page)
             else:
                 from Models.diagnostic_report import write_diagnostic_report
+                from Models.omega_analysis import analyze_rangements
                 output_dir = Path(request['output_dir']) if request.get('output_dir') else None
+                metadata = frames.source_metadata
+                sources = metadata.get('sources') or ([metadata] if metadata.get('filepath') else [])
+                robot_outcomes = (analyze_rangements(sources, request.get('omega_paths', ()),
+                                                    include_alpha_only=False) if sources else None)
                 path = write_diagnostic_report(request['incidents'], output_dir=output_dir, frames=frames,
-                                               source_name=request.get('source_name', ''))
+                                               source_name=request.get('source_name', ''), robot_outcomes=robot_outcomes)
                 send('result', str(path.resolve()))
         send('done', {})
         return
@@ -126,66 +175,77 @@ def _run(request, send):
             emitter.emit('read', 'Lecture et construction', done, total, 'octets')
 
         step('read', 'Lecture et construction...')
+        stat = filepath.stat()
         entry = {'filepath': str(filepath), 'name': filename,
-                 'modified_ts': filepath.stat().st_mtime, 'parse_error': '', 'store': None}
+                 'modified_ts': stat.st_mtime, 'parse_error': '', 'store': None}
         source_metadata = {}
         directory = Path(request['session']) / f'entry-{number}'
-        collector = SegmentCollector()
+        collector = SegmentCollector(unique_lines=True)
 
-        def collected_frames():
-            for frame in iter_frames(str(filepath), progress_cb=progress, min_dt=0.0,
-                                     source_metadata_output=source_metadata):
-                collector.consume(frame)
-                yield frame
-
-        try:
-            count = measure('lecture_construction_stockage', lambda: write_frame_store_iter(
-                collected_frames(), directory, source_metadata=source_metadata))
-        except Exception as exc:
-            if mode == 'file':
-                raise
-            entry['parse_error'] = str(exc)
-            send('entry', entry)
-            send('entry_done', {'frames': 0, 'events': 0, 'diagnostics': 0, 'references': 0})
-            continue
-        measurements = measure('finalisation_mesures', collector.finish)
-        events = collector.events
-        emitter.emit('read', 'Lecture et construction', state='done')
-        step('diagnostic', 'Analyse diagnostic...')
-        emitter.emit('diagnostic', 'Diagnostics', force=True)
-        camera_report = {}
-        trace_metadata = {}
         policy = request.get('resource_policy') or {}
         origin = read_trace_origin(filepath)
-        execution = nullcontext(None)
-        if policy.get('max_workers', 1) > 1:
-            from Models.diagnostic_parallel import DiagnosticExecution
-            execution = DiagnosticExecution(collector.lines, origin, directory, policy)
-        with execution as parallel, FrameStore(directory) as frames:
-            diagnostics = measure('diagnostics', lambda: build_diagnostics(
-                frames, events, measurements, camera_report_output=camera_report,
-                trace_origin=origin, trace_metadata_output=trace_metadata,
-                line_states=collector.lines, state_incidents=collector.states.finish(),
-                parallel_execution=parallel,
-                progress_cb=lambda task, done, total: emitter.emit(
-                    'diagnostic', task, done, total, 'parcours')))
-            if parallel:
-                timings['projection_parallele'] = parallel.timings['projection']
-                for family, values in parallel.timings.items():
-                    if isinstance(values, dict):
-                        for name, duration in values.items():
-                            timings[f'parallele_{family}_{name}'] = duration
+        early = parallel = None
+        with ExitStack() as scope:
+            if policy.get('max_workers', 1) > 1:
+                from Models.diagnostic_parallel import DiagnosticExecution
+                if mode == 'file':
+                    source = (str(filepath), stat.st_size, stat.st_mtime_ns)
+                    early = scope.enter_context(DiagnosticExecution(
+                        collector.lines, origin, directory, policy, trace_source=source))
+            try:
+                frames = iter_frames(str(filepath), progress_cb=progress, min_dt=0.0,
+                                     source_metadata_output=source_metadata, _borrow_for_loading=True)
+                count = measure('lecture_construction_stockage', lambda: write_frame_store_iter(
+                    frames, directory, source_metadata=source_metadata, track_navigation=mode == 'file',
+                    parser_frames=True, collect_frame=collector.consume))
+            except Exception as exc:
+                if mode == 'file':
+                    raise
+                entry['parse_error'] = str(exc)
+                send('entry', entry)
+                send('entry_done', {'frames': 0, 'events': 0, 'diagnostics': 0, 'references': 0})
+                continue
+            measurements = measure('finalisation_mesures', collector.finish)
+            events = collector.events
+            emitter.emit('read', 'Lecture et construction', state='done')
+            step('diagnostic', 'Analyse diagnostic...')
+            emitter.emit('diagnostic', 'Diagnostics', force=True)
+            camera_report = {}
+            trace_metadata = {}
+            if early is None and policy.get('max_workers', 1) > 1:
+                parallel = scope.enter_context(DiagnosticExecution(collector.lines, origin, directory, policy))
+            elif early is not None and early.tasks:
+                current_stat = filepath.stat()
+                if (current_stat.st_size, current_stat.st_mtime_ns) == (stat.st_size, stat.st_mtime_ns):
+                    parallel = early
+            with FrameStore(directory) as frames:
+                diagnostics = measure('diagnostics', lambda: build_diagnostics(
+                    frames, events, measurements, camera_report_output=camera_report,
+                    trace_origin=origin, trace_metadata_output=trace_metadata,
+                    line_states=collector.lines, state_incidents=collector.states.finish(),
+                    parallel_execution=parallel,
+                    progress_cb=lambda task, done, total: emitter.emit(
+                        'diagnostic', task, done, total, 'parcours')))
+                if parallel:
+                    timings['projection_parallele'] = parallel.timings['projection']
+                    for family, values in parallel.timings.items():
+                        if isinstance(values, dict):
+                            for name, duration in values.items():
+                                timings[f'parallele_{family}_{name}'] = duration
         emitter.emit('diagnostic', 'Diagnostics', state='done')
         step('references', 'Finalisation des references...')
         emitter.emit('references', 'References', force=True)
         references = measure('references', lambda: collector.references.finish(events)) if mode == 'file' else []
-        health_observations = collector.health.finish(diagnostics, collector.lines, origin)
+        health_observations = measure('radar', lambda: collector.health.finish(diagnostics, collector.lines, origin))
         emitter.emit('references', 'References', state='done')
         del collector
         step('display', 'Preparation du viewer...')
         emitter.emit('display', 'Stockage des resultats', done=0, total=4, force=True)
         from Models.folder_catalog import read_source_identity
         source_metadata['identity'] = measure('identite', lambda: read_source_identity(filepath))
+        source_metadata['filepath'] = str(filepath.resolve())
+        source_metadata['source_stat'] = (stat.st_size, stat.st_mtime_ns)
+        started = time.perf_counter()
         update_store_metadata(directory, measurement_summary=measurements['summary'],
                               trace_period=trace_metadata, source_metadata=source_metadata,
                               health_observations=health_observations)
@@ -196,15 +256,12 @@ def _run(request, send):
         del measurements
         with (directory / 'events.pkl').open('wb') as output:
             pickle.dump(events, output, protocol=pickle.HIGHEST_PROTOCOL)
+        timings['stockage_resultats'] = timings.get('stockage_resultats', 0.) + time.perf_counter() - started
         entry['store'] = str(directory)
         entry['navigation'] = measure('navigation', lambda: prepare_navigation(events, diagnostics, references))
         emitter.emit('display', 'Transmission des resultats', done=1, total=4, force=True)
-        send('entry', entry)
-        for key, items in (('events', events), ('diagnostics', diagnostics), ('references', references)):
-            for start in range(0, len(items), 500):
-                send(key, items[start:start + 500])
-        send('entry_done', {'frames': count, 'events': len(events),
-                            'diagnostics': len(diagnostics), 'references': len(references)})
+        measure('transmission', lambda: _send_entry(send, entry, count, events, diagnostics, references,
+                                                    stored_entry=request.get('stored_entry', False)))
     send('done', {'mode': mode, 'directory': str(path), 'timings': timings})
 
 
@@ -288,8 +345,8 @@ def _run_native_folder(request, send):
                 emitter.emit('read', 'Lecture et construction', .8 * done / max(total, 1), 1, 'octets')
 
             count = write_frame_store_iter(iter_frames(source['filepath'], min_dt=0.0,
-                source_metadata_output=metadata, progress_cb=parsing_progress), store,
-                source_metadata=metadata)
+                source_metadata_output=metadata, progress_cb=parsing_progress, _borrow_for_loading=True), store,
+                source_metadata=metadata, parser_frames=True)
             timings['lecture_construction_stockage'] = timings.get('lecture_construction_stockage', 0) + time.perf_counter() - tick
             after = Path(source['filepath']).stat()
             if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
@@ -329,13 +386,9 @@ def _run_native_folder(request, send):
     timings['navigation'] = time.perf_counter() - tick
     send('step', (title, "Preparation de l'affichage...", 'display'))
     tick = time.perf_counter()
-    send('entry', data)
-    for key, items in (('events', events), ('diagnostics', diagnostics), ('references', references)):
-        for start in range(0, len(items), 500):
-            send(key, items[start:start + 500])
     with FrameStore(data['store']) as frames:
-        send('entry_done', {'frames': len(frames), 'events': len(events),
-                            'diagnostics': len(diagnostics), 'references': len(references)})
+        _send_entry(send, data, len(frames), events, diagnostics, references,
+                    stored_entry=request.get('stored_entry', False))
     timings['transmission'] = time.perf_counter() - tick
     send('done', {'timings': timings})
 
