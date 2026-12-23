@@ -26,7 +26,8 @@ def log(path, rows):
         output.write('OUVERTURE DE LA TRACE le 26/10/2026\n')
         for seconds, message in rows:
             minutes, sec = divmod(seconds, 60)
-            output.write(f' 26|15:{26+minutes:02}:{sec:02}.0 {message}\n')
+            hours, minute = divmod(26 + minutes, 60)
+            output.write(f' 26|{15+hours:02}:{minute:02}:{sec:02}.0 {message}\n')
     return path
 
 
@@ -600,9 +601,9 @@ class OmegaAnalysisTests(unittest.TestCase):
         result = analyze_rangements(self.sources, [path])
         families = result['unknown_followups']
         self.assertEqual({key: value['count'] for key, value in families.items()},
-                         {'PUTE': 1, 'PUTA': 1, 'EMPTY': 1, 'movement_error': 1, 'unattributed': 1})
+                         {'PUTE_failed': 1, 'PUTA_failed': 1, 'EMPTY': 1, 'movement_error': 1, 'unattributed': 1})
         self.assertEqual(result['counts']['unknown'], 5)
-        puta = families['PUTA']['examples'][0]['next_action']
+        puta = families['PUTA_failed']['examples'][0]['next_action']
         self.assertTrue(puta['attributed'])
         self.assertEqual(len(puta['evidence']), 3)
         self.assertIn('Erreur de déplacement', puta['evidence'][1]['text'])
@@ -614,20 +615,89 @@ class OmegaAnalysisTests(unittest.TestCase):
         ])
         result = analyze_rangements(self.sources, [path, copy])
         families = result['unknown_followups']
-        self.assertNotIn('PUTE', families)
+        self.assertNotIn('PUTE_failed', families)
         self.assertEqual(families['unattributed']['count'], 2)
         self.assertFalse(next(case['next_action']['attributed'] for case in families['unattributed']['examples']
                               if case['id_alpha'] == 100))
 
-    def test_followups_stop_at_documented_window_and_end_of_file(self):
+    def test_followups_distinguish_end_of_file_and_a_late_put_without_reply(self):
         path = omega_log(self.attachments / 'TracOmega001.old', [(3, 100, 1, [])])
         result = analyze_rangements(self.sources, [path])
-        case, = result['unknown_followups']['unattributed']['examples']
-        self.assertNotIn('next_action', case)
+        case, = result['unknown_followups']['end_of_trace']['examples']
+        self.assertTrue(case['next_action']['attributed'])
         with path.open('a', encoding='latin-1') as stream:
             stream.write('26|15:29:00.0 GRIPPER PUTA 1x boîte(s): Code:FICTIF\n')
         result = analyze_rangements(self.sources, [path])
-        self.assertNotIn('next_action', result['unknown_followups']['unattributed']['examples'][0])
+        self.assertEqual(result['counts']['stored'], 0)
+        case, = result['unknown_followups']['end_of_trace']['examples']
+        self.assertIn('GRIPPER PUTA', case['next_action']['evidence'][0]['text'])
+        with path.open('a', encoding='latin-1') as stream:
+            stream.write('FERMETURE DE LA TRACE\n')
+        result = analyze_rangements(self.sources, [path])
+        self.assertEqual(result['unknown_followups']['end_of_trace']['count'], 1)
+        with path.open('a', encoding='latin-1') as stream:
+            stream.write("OUVERTURE DE LA TRACE le 26/10/2026\n26|15:29:01.0 r rep ='OK'\n")
+        result = analyze_rangements(self.sources, [path])
+        self.assertEqual(result['counts']['stored'], 0)
+        self.assertNotIn('end_of_trace', result['unknown_followups'])
+
+    def test_put_success_retry_and_confirmed_returns(self):
+        shelf = 'GRIPPER PUTE 1x boîte(s): Code:FICTIF face:2 G17'
+        chute = 'GRIPPER PUTA 1x boîte(s): Code:FICTIF P02-01'
+        ok, error = "r rep ='OK'", "r rep ='Err NOK (-25)'"
+        returned = ["vide toutes ces boites dans la 'zone de retour'",
+                    'GRIPPER EMPTY 1x boîte(s)', ok, '--> 80 mm de boite(s) vue(s)']
+        path = omega_log(self.attachments / 'TracOmega001.old', [
+            (3, 100, 1, [shelf, ok]),
+            (63, 101, 2, [chute, ok]),
+            (123, 102, 3, [shelf, ok, 'Erreur PUTE', *returned]),
+            (183, 103, 4, [chute, error, *returned]),
+            (243, 104, 5, [chute, error, shelf, ok]),
+        ])
+        result = analyze_rangements(self.sources, [path])
+        self.assertEqual((result['counts']['stored'], result['counts']['omega_return']), (3, 2))
+        groups = result['destination_breakdowns']
+        self.assertEqual(groups['stored']['PUTA']['examples'][0]['destination'], 'P02-01')
+        self.assertEqual(groups['stored']['PUTE']['count'], 2)
+        for kind in ('PUTE_failed', 'PUTA_failed'):
+            case, = groups['omega_return'][kind]['examples']
+            self.assertTrue(any(kind[:4] in row['text'] for row in case['proof']))
+            self.assertTrue(any('80 mm' in row['text'] for row in case['proof']))
+
+        copy = omega_log(self.attachments / 'copie.old', [(3, 100, 1, [shelf, error])])
+        result = analyze_rangements(self.sources, [path, copy])
+        self.assertEqual(result['counts']['stored'], 2)
+        self.assertEqual(result['unknown_followups']['unattributed']['examples'][0]['id_alpha'], 100)
+
+        omega_log(path, [(3, 100, 1, [shelf, error, *returned[:-1],
+                                       '--> 0 mm de boite(s) vue(s)'])])
+        result = analyze_rangements(self.sources, [path])
+        self.assertEqual(result['counts']['omega_return'], 0)
+        self.assertEqual(result['unknown_followups']['PUTE_failed']['count'], 1)
+
+    def test_three_same_reference_gets_over_two_minutes(self):
+        path = omega_log(self.attachments / 'groupement.old', [
+            (3, 100, 1, []), (63, 101, 2, []), (123, 102, 3, [
+                'GRIPPER MT 1x boîte(s)', "r rep ='OK'",
+                'GRIPPER PUTA 3x boîte(s): Code:FICTIF P02-01',
+                '--> avant op. PacksOnGripper: [1-FICTIF(100x20x80 3g y=80)] '
+                '[2-FICTIF(100x20x80 3g y=160)] [3-FICTIF(100x20x80 3g y=240)]',
+                "r rep ='OK'",
+            ]),
+        ])
+        lines = path.read_text(encoding='latin-1').splitlines()
+        pack = '--> avant op. PacksOnGripper: [1-FICTIF(100x20x80 3g y=80)]'
+        for time, content in [('15:28:05', pack + ' [2-FICTIF(100x20x80 3g y=160)]'),
+                              ('15:27:05', pack)]:
+            position = next(i for i, line in enumerate(lines) if time in line)
+            lines.insert(position + 1, lines[position].split(' GRIPPER')[0] + ' ' + content)
+        trace = '\n'.join(lines)
+        path.write_text(trace, encoding='latin-1')
+        result = analyze_rangements(self.sources, [path])
+        group = result['destination_breakdowns']['stored']['PUTA']
+        self.assertEqual([row['id_alpha'] for row in group['examples']], [102, 101, 100])
+        path.write_text(trace.replace('PUTA 3x', 'PUTA 2x'), encoding='latin-1')
+        self.assertEqual(analyze_rangements(self.sources, [path])['counts']['stored'], 0)
 
     def test_replay_rewind_stays_in_current_segment(self):
         from unittest.mock import Mock
@@ -648,6 +718,101 @@ class OmegaAnalysisTests(unittest.TestCase):
             TraceView._rewind_for_report(owner, 7, 2)
             owner._go_to.assert_called_once_with(5)
 
+    def retours_alpha(self, scenarios):
+        returned = ["demande au gripper de vider tous ces produits (par 'EMPTY') sortie 99 ...",
+                    'GRIPPER EMPTY-NW 1x boîte(s)', "r rep ='OK'", '--> 80 mm de boite(s) vue(s)']
+        cases = [(20*i, 100+i, 1+i, [*scenario, *returned]) for i, scenario in enumerate(scenarios)]
+        log(self.sources[0]['filepath'], [(t+4, f'@T{txn}@OMEGA:T5-DEL-PACK@Ok@{ida}')
+                                        for t, ida, txn, _ in cases])
+        path = omega_log(self.attachments / 'TracOmega001.old', cases)
+        return analyze_rangements(self.sources, [path])
+
+    def test_scenarios_retour_alpha(self):
+        turn = 'fin retournement boite sur le plateau tournant (Ok)'
+        request = 'SAE:demande mesure boite FICTIF id='
+        correct = 'dimensions (lxHxL) correctes (mesure-BdD) dl=2 dH=-2 dL=3'
+        update = 'MAJ des dimensions de la boite sur le gripper '
+        scenarios = {
+            'no_operation': [],
+            'turned': [turn],
+            'turn_error': ['défaut sur le PLATEAU TOURNANT'],
+            'measure_unconfirmed': [request+'603'],
+            'dimensions': [request+'604', 'dimensions (lxHxL) non conformes'],
+            'measure_failed': [request+'605', 'mesure impossible'],
+            'measured': [request+'606', correct, update+'(id:606 idA:106 )'],
+            'measured_turn': [request+'607', correct, update+'(id:607 idA:107 )', turn],
+            'unreadable': ['Rejet-T-Alpha code-barres illisible'],
+            'atypical': ['GRIPPER PUTE 1x boîte(s): Code:FICTIF', "r rep ='Err NOK (-25)'"],
+        }
+        result = self.retours_alpha(scenarios.values())
+        families = result['destination_breakdowns']['returned']
+        self.assertEqual(result['counts']['returned'], len(scenarios))
+        self.assertEqual(set(families), set(scenarios))
+        for i, key in enumerate(scenarios):
+            self.assertEqual(families[key]['count'], 1)
+            sample, = families[key]['examples']
+            self.assertEqual(sample['id_alpha'], 100+i)
+            self.assertEqual(sample['after_return'], 'unlinked')
+            self.assertTrue(all(any(text in row['text'] for row in sample['proof']) for text in scenarios[key]))
+
+    def test_retour_charge_multiple_sans_motif_individuel(self):
+        path = omega_log(self.attachments / 'groupement.old', [
+            (3, 100, 1, []), (63, 101, 2, [
+                'Rejet-T-Alpha hors gabarit',
+                "demande au gripper de vider tous ces produits (par 'EMPTY') sortie 99 ...",
+                'GRIPPER EMPTY-NW 2x boîte(s)',
+                '--> avant op. PacksOnGripper: [1-FICTIF(100x20x80 3g y=80)] [2-FICTIF(100x20x80 3g y=160)]',
+                "r rep ='OK'", '--> 160 mm de boite(s) vue(s)',
+            ]),
+        ])
+        lines = path.read_text(encoding='latin-1').splitlines()
+        index = next(i for i, line in enumerate(lines) if '15:27:05' in line)
+        lines.insert(index+1, lines[index].split(' GRIPPER')[0] +
+                     ' --> avant op. PacksOnGripper: [1-FICTIF(100x20x80 3g y=80)]')
+        path.write_text('\n'.join(lines)+'\n', encoding='latin-1')
+        result = analyze_rangements(self.sources, [path])
+        self.assertEqual(result['counts']['returned'], 2)
+        self.assertEqual(result['destination_breakdowns']['returned']['undetermined']['count'], 2)
+
+    def test_616_retours_pagination_et_relecture(self):
+        from playwright.sync_api import sync_playwright
+
+        result = self.retours_alpha([[] for _ in range(616)])
+        family = result['destination_breakdowns']['returned']['no_operation']
+        self.assertEqual(family['count'], 616)
+        self.assertEqual([row['id_alpha'] for row in family['examples']], list(range(715, 99, -1)))
+        payload = build_report_payload([], source_name='Retours fictifs')
+        payload['robot_outcomes'] = _prepare_robot_outcomes(result, None, None, None, None)
+        with patch('Models.diagnostic_report.build_report_payload', return_value=payload):
+            report = write_diagnostic_report([], self.root / 'rapport')
+        bridge = ReportBridge()
+        self.addCleanup(bridge.close)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel='msedge', headless=True)
+            page = browser.new_page()
+            page.set_default_timeout(5000)
+            page.goto(bridge.register(report))
+            page.wait_for_selector('[data-connected=true]')
+            page.locator('button[data-pick-slice=returned]').click()
+            group = page.locator('[data-open=omega-returned-no_operation]')
+            self.assertNotIn('Dernières prises', page.locator('.pick-distribution-detail').inner_text())
+            self.assertEqual(group.locator('.omega-case').count(), 0)
+            group.locator('summary').first.click()
+            group.locator('.alpha-page-range').wait_for()
+            self.assertEqual(group.locator('.omega-case').count(), 20)
+            for _ in range(30):
+                group.locator('[data-alpha-direction=next]').click()
+            self.assertEqual(group.locator('.alpha-page-range').inner_text(), '601 à 616 sur 616')
+            self.assertEqual(group.locator('.omega-case').count(), 16)
+            group.locator('.omega-replay').last.click()
+            target, complete, response = bridge.commands.get(timeout=5)
+            response.update(ok=True)
+            complete.set()
+            self.assertEqual((target['line'], target['rewind_seconds']), (102, 2))
+            group.locator('[data-alpha-direction=previous]').click()
+            self.assertEqual(group.locator('.alpha-page-range').inner_text(), '581 à 600 sur 616')
+            browser.close()
+
     def test_repasses_liees_au_rangement_ou_a_une_simple_relecture(self):
         first_serial, second_serial = 'ABC987654', 'XYZ123456'
         rows = (self.replay_passage(3, 100, 1, first_serial)
@@ -664,6 +829,9 @@ class OmegaAnalysisTests(unittest.TestCase):
                           (123, 102, 3, stock), (183, 103, 4, returned)])
         outcomes = analyze_rangements(self.sources, [path])
         self.assertEqual((outcomes['counts']['returned'], outcomes['counts']['stored']), (3, 1))
+        self.assertEqual({row['id_alpha']: row['after_return']
+                          for group in outcomes['destination_breakdowns']['returned'].values()
+                          for row in group['examples']}, {100: 'returned', 101: 'stored', 103: 'read'})
         repasses = outcomes['repasses']
         self.assertEqual((repasses['linked_returns'], repasses['stored_chains'], repasses['unknown_returns']),
                          (3, 1, 0))
@@ -862,6 +1030,7 @@ class OmegaAnalysisTests(unittest.TestCase):
                         self.assertEqual(bilan.locator('.omega-partial').count(), int(index == 1))
                         self.assertEqual(bilan.get_by_role('heading', level=2).inner_text(), 'Suivi Oméga')
                         self.assertEqual(bilan.locator('[data-pick-section=stored]').count(), 1)
+                        self.assertIn('Étagères du robot', bilan.locator('[data-open=omega-stored-PUTE] > summary').inner_text())
                         self.assertEqual(bilan.locator('.pick-distribution-strip > span').count(), 4)
                         self.assertEqual(bilan.locator('.robot-panels').count(), 0)
                         self.assertEqual(page.locator('[data-health-axis=good_picks]').count(), 0)
@@ -877,10 +1046,17 @@ class OmegaAnalysisTests(unittest.TestCase):
                         chart.locator('[data-pick-open]').click()
                         bilan.locator('[data-pick-section=returned]').click()
                         self.assertIn('sortie 99', bilan.locator('.pick-distribution-detail').inner_text())
+                        family = bilan.locator('[data-open=omega-returned-no_operation]')
+                        family.locator('summary').first.click()
+                        family.locator('.omega-case').wait_for()
+                        self.assertIn('Suite inconnue (1)', family.inner_text())
+                        family.locator('.omega-case-proof > summary').click()
+                        self.assertIn('@T2@OMEGA:T5-DEL-PACK@Ok@101', family.inner_text())
+                        self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'))
                         chart.locator('button[data-pick-slice=unknown]').press('Enter')
                         self.assertEqual(bilan.locator('[data-pick-section]').count(), 1)
                         self.assertEqual(bilan.locator('[data-pick-section]').get_attribute('data-pick-section'), 'unknown')
-                        bilan.locator('[data-open=omega-followup-PUTE] > summary').click()
+                        bilan.locator('[data-open=omega-followup-PUTE_failed] > summary').click()
                         bilan.locator('.omega-case-proof > summary').first.click()
                         self.assertIn('@T3@OMEGA:T5-DEL-PACK@Ok@102',
                                       bilan.locator('.omega-proof-columns').inner_text())
@@ -899,6 +1075,9 @@ class OmegaAnalysisTests(unittest.TestCase):
                 with pdfium.PdfDocument(pdf) as document:
                     text = '\n'.join(p.get_textpage().get_text_range() for p in document)
                 self.assertIn(ratio if not index else 'Prise par Oméga', text)
+                if index:
+                    self.assertIn('Étagères du robot', text)
+                    self.assertIn('Échec PUTE', text)
                 self.assertNotIn('Tolérances observées', text)
                 self.assertEqual('Oméga couvre' in text, index == 1)
                 if index == 2:
@@ -907,7 +1086,7 @@ class OmegaAnalysisTests(unittest.TestCase):
                         page.goto(bridge.register(report))
                         page.wait_for_selector('[data-connected=true]')
                         page.locator('button[data-pick-slice=unknown]').click()
-                        page.locator('[data-open=omega-followup-PUTE] > summary').click()
+                        page.locator('[data-open=omega-followup-PUTE_failed] > summary').click()
                         page.locator('.omega-replay').first.click()
                         target, complete, response = bridge.commands.get(timeout=5)
                         response.update(ok=True)
@@ -934,7 +1113,7 @@ class OmegaAnalysisTests(unittest.TestCase):
                 payload = dict(payloads[-1], alpha_qualified_picks=qualified, health_radar=radar, robot_outcomes=prepared,
                                confirmed_storage=confirmed)
                 if outcomes is not None:
-                    payload.update(unknown={'count': 1, 'total': 6}, before_robot_pick={
+                    payload.update(unknown={'count': 24, 'total': 310}, before_robot_pick={
                         'available': True, 'count': 1, 'reasons': {'uncertain': 1},
                         'details': {'uncertain': {'cycle_end_unseen': {'count': 1, 'occurrences': []}}}})
                     payload['camera'] = {'available': True, 'chart': []}
@@ -947,7 +1126,23 @@ class OmegaAnalysisTests(unittest.TestCase):
                     counter.click()
                 else:
                     self.assertEqual(counter.locator('.unknown-caption').inner_text(), 'Rangé')
-                    self.assertIn('1 / 6',page.locator('.camera-panel > summary .camera-unknown-counter').inner_text())
+                    camera_counter = page.locator('.camera-panel > summary .camera-unknown-counter')
+                    self.assertEqual(camera_counter.locator('.unknown-caption').inner_text(), 'UNKNOWN')
+                    self.assertEqual(camera_counter.locator('strong').inner_text(), '24 / 310')
+                    self.assertEqual(camera_counter.locator('.unknown-percent').inner_text(), '7,7 %')
+                    viewport = page.viewport_size
+                    for width in (1440, 390, 320):
+                        with self.subTest(width=width):
+                            page.set_viewport_size(dict(viewport, width=width))
+                            self.assertGreaterEqual(camera_counter.evaluate(
+                                '(node) => parseFloat(getComputedStyle(node).fontSize)'), 15)
+                            self.assertTrue(camera_counter.evaluate('''node => {
+                                const summary = node.parentElement.getBoundingClientRect();
+                                const bounds = node.getBoundingClientRect();
+                                return bounds.top > summary.top && bounds.right <= summary.right
+                                    && node.scrollWidth <= node.clientWidth;
+                            }'''))
+                    page.set_viewport_size(viewport)
                     if outcomes['covered']:
                         page.locator('button[data-pick-slice=stored]').click()
                 bilan = page.locator('#bilan-prises-robot')
@@ -963,12 +1158,12 @@ class OmegaAnalysisTests(unittest.TestCase):
                     self.assertEqual(page.locator('.counter-grid .unknown-caption').all_text_contents(),
                                      ['Rangé', 'Rejet'])
                     no_pick = page.locator('a.no-pick-counter')
-                    self.assertEqual(no_pick.locator('.unknown-values').inner_text(), '1 / 6')
+                    self.assertEqual(no_pick.locator('.unknown-values').inner_text(), '1 / 310')
                     no_pick.click()
                     self.assertTrue(page.locator('#bilan-sans-prise[open]').is_visible())
                     self.assertEqual(page.locator('[data-health-axis=good_picks]').count(), 0)
                     page.locator('.health-label[data-health-axis=rejections]').press('Enter')
-                    self.assertIn('Rejets · 16,7 %', page.locator('.health-detail').inner_text())
+                    self.assertIn('Rejets · 0,3 %', page.locator('.health-detail').inner_text())
                     page.locator('[data-health-rejection]').click()
                     self.assertTrue(page.locator('#bilan-sans-prise[open]').is_visible())
                     page.locator('button[data-pick-slice=returned]').click()

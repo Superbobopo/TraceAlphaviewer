@@ -5,10 +5,64 @@ from pathlib import Path
 import os
 import sys
 import gc
+import traceback
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+def check_inbox(home, app):
+    """Tableau des traces reçues, avec des envois fictifs et sans réseau."""
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+    from Models import trace_inbox
+    panel, now = home._inbox, datetime.now()
+    uploads = [trace_inbox.Upload(name, (now - timedelta(days=age)).strftime('%Y-%m-%d_%Hh%Mm%Ss_000000000'),
+        'TracAlpha1_2026-12-12_au_2026-12-18.zip', 5_000_000)
+        for age, name in enumerate(('Pharmacie Élysée', 'Pharmacie Test', 'Pharmacie ' + 'longue ' * 40))]
+    history = {uploads[1].path}
+    panel.on_fetch = Mock(return_value=True)
+    panel.password = 'test'
+    with patch.object(trace_inbox, 'load_password', return_value='test'), \
+            patch.object(trace_inbox, 'load_history', return_value=history):
+        panel._refreshed(uploads, history, '', False, 'test')
+        app.update()
+        assert panel._form is None and panel._badge.cget('text') == '2 nouvelles'
+        assert [row[0] for row in panel._rows] == uploads[:1]  # jours passés repliés
+        for upload in uploads[1:]:
+            panel._toggle_day(upload.moment.date())
+        assert [row[0] for row in panel._rows] == uploads
+        panel._filter_changed('Nouvelles')
+        assert [row[0] for row in panel._rows] == [uploads[0], uploads[2]]
+        panel._filter_changed('Toutes')
+        panel._search.insert(0, 'elysee')
+        panel._search_changed()
+        assert [row[0] for row in panel._rows] == uploads[:1]
+        panel._clear_search()
+        assert len(panel._rows) == 3
+        panel._canvas.yview_moveto(0)
+        _, top, bottom = panel._rows[0]
+        outside = SimpleNamespace(x=panel._x['name'], y=(top + bottom) // 2)
+        panel._click(outside)
+        panel.on_fetch.assert_not_called()
+        button = SimpleNamespace(x=panel._x['action'] + 5, y=(top + bottom) // 2)
+        panel._click(button)
+        panel.on_fetch.assert_called_once_with(uploads[0])
+        panel.set_busy(True)
+        panel._click(button)
+        panel.on_fetch.assert_called_once()
+        panel.set_busy(False)
+        assert panel.active is None
+        panel._highlight(None)
+        panel._move(1)
+        panel._move(1)
+        assert panel._current == 1
+        panel._refreshed(None, history, 'Serveur fictif injoignable', False, 'test')
+        assert panel._status.cget('text') == 'Serveur fictif injoignable' and len(panel._rows) == 3
+        panel._refreshed(None, history, 'Mot de passe FTPS refusé.', True, 'test')
+        assert panel._form is not None and not panel._rows
+    app.update()
 
 
 def main():
@@ -43,7 +97,6 @@ def main():
             app.deiconify()
             app.update()
             assert home._file_receiver is not None, home._receive_status.cget('text')
-            assert home._paste_button.cget('state') == 'normal'
             assert len(home._open_buttons) == 2
             for scale in (1., 1.25, 1.5):
                 ctk.set_window_scaling(scale)
@@ -51,9 +104,11 @@ def main():
                 height = min(750, int((app.winfo_screenheight() - 100) / scale))
                 app.geometry(f'820x{height}')
                 app.update()
-                for widget in (home._paste_button, home._receive_status, home._landing_hint):
+                for widget in (home._receive_status, home._inbox.frame, home._inbox._status):
                     assert widget.winfo_rooty() >= home.winfo_rooty()
                     assert widget.winfo_rooty() + widget.winfo_height() <= home.winfo_rooty() + home.winfo_height()
+                assert home._inbox._canvas.winfo_height() >= 78 * scale, 'Aucune ligne complète visible'
+            check_inbox(home, app)
             receiver = home._file_receiver
             def choose(*args, **kwargs):
                 assert not receiver.enabled
@@ -63,7 +118,7 @@ def main():
                 home._open_folder()
             assert receiver.enabled
             receiver.paste = Mock()
-            home._paste_button.invoke()
+            home._paste_trace()
             receiver.paste.assert_called_once()
             assert any(sequence == '<Control-v>' for sequence, _ in home._shortcut_bindings)
             home._load = Mock()
@@ -71,13 +126,13 @@ def main():
             home._receive_started(receiver, 1)
             assert home._receive_status.cget('text').startswith('Réception ou extraction en cours…')
             assert all(button.cget('state') == 'disabled' for button in home._open_buttons)
-            assert home._paste_button.cget('state') == 'disabled'
+            assert home._inbox.busy
             with TemporaryDirectory() as directory:
                 path = Path(directory)/'trace é.old'
                 path.write_bytes(b'Alpha\r\n')
                 home._receive_finished(receiver, 1, path, None)
                 home._load.assert_called_once_with(str(path))
-                assert home._paste_button.cget('state') == 'normal'
+                assert not home._inbox.busy
                 home._load_folder = Mock()
                 receiver.busy, receiver.token = True, 2
                 home._receive_started(receiver, 2)
@@ -91,7 +146,7 @@ def main():
                 home._cancel_receive()
                 home._receive_finished(receiver, 3, None, None)
                 assert home._receive_status.cget('text') == 'Réception annulée.'
-                assert home._paste_button.cget('state') == 'normal'
+                assert not home._inbox.busy
                 home._receive_error(receiver, 'Erreur fictive de réception')
                 assert 'Erreur fictive' in home._receive_status.cget('text')
                 home.hide()
@@ -110,6 +165,7 @@ def main():
             assert not callbacks, callbacks
             print('Accueil compact à 100/125/150 %, bouton, raccourci, réception et réouverture : OK')
         except Exception as exc:
+            traceback.print_exc()
             errors.append(repr(exc))
         finally:
             if app is not None:

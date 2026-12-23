@@ -201,9 +201,28 @@
 .report .box-counters.omega-reject-only{flex-basis:auto;max-width:100%}
 .report .omega-reject-only .counter-grid{grid-auto-flow:column;grid-template-columns:none;grid-auto-columns:minmax(0,1fr)}
 .report .omega-reject-only .passage-counter{min-height:62px;padding:8px 26px 8px 12px}
-.report .camera-panel .camera-unknown-counter{display:inline-flex;align-items:center;gap:4px;vertical-align:middle;min-height:0;margin-left:5px;padding:3px 4px;border-radius:5px;font-size:.66rem;line-height:1.15;white-space:nowrap}
-.report .camera-unknown-counter .unknown-percent{font-size:inherit;padding:1px 3px}
-.report .camera-header-badges{display:inline-flex;align-items:center;vertical-align:middle;white-space:nowrap}
+.report .camera-panel .camera-unknown-counter {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  width: 218px;
+  max-width: 100%;
+  min-height: 64px;
+  gap: 4px;
+  margin: 12px 0 0 auto;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  white-space: normal;
+}
+.report .camera-unknown-counter .unknown-caption{font-size:12px;letter-spacing:.04em}
+.report .camera-unknown-values{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 10px}
+.report .camera-unknown-counter .camera-unknown-values strong{font-size:20px;line-height:1.2}
+.report .camera-unknown-counter .unknown-percent{font-size:14px;padding:2px 7px}
+@media(max-width:420px){.report .camera-panel .camera-unknown-counter{width:100%}}
 .report .omega-case{min-width:0;padding:6px;border:1px solid #dce6ef;border-radius:8px;background:#fff}
 .report .omega-replay{display:block;max-width:100%;margin-bottom:4px;text-align:left;white-space:normal}
 .report .omega-proof-columns .omega-next-heading{margin-top:9px}
@@ -371,3 +390,35 @@
   .report .camera-readers{grid-template-columns:repeat(2,minmax(0,1fr));padding-top:9px;margin-top:12px}
   .report .camera-sidebar .camera-row-heading{font-size:.85rem}
 }
+/* Base de l'Alpha : précisions fondues dans les constats existants. */
+.report .base-hint{display:grid;gap:8px;margin:0 0 12px}
+.report .base-hint p{margin:0}
+.report .base-rise{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.report .base-rise button{display:grid;text-align:left;font-weight:600}
+.report .base-rise small,.report .base-note{display:block;font-weight:400;color:var(--muted)}
+.report .base-lines{margin:12px 0;padding:12px 16px;border-left:3px solid #7fa3c6;background:#f3f7fb;border-radius:0 9px 9px 0}
+.report .base-lines h4{margin:0 0 4px}
+.report .base-lines ul{margin:0}
+.report .host-refused button{margin-left:6px}
+.report .camera-base{padding:9px 12px;margin-bottom:10px;background:#f3f7fb;border-radius:9px;font-size:.85rem}
+.report .camera-base p{margin:0}
+.report .camera-base .is-wrong,.report .camera-mute{color:#8f2436}
+.report .camera-mute{font-size:.85rem}
+.report .base-legend{display:flex;flex-wrap:wrap;align-items:center;gap:7px;font-size:14px;margin:4px 0}
+.report .base-legend i{width:11px;height:11px;border-radius:3px;background:#b4c2cf}
+.report .base-legend i:not(:first-child){margin-left:12px}
+.report .base-legend i.is-traced{background:var(--blue)}
+.report .base-readout{min-height:1.5em;margin:8px 0 14px;font-size:14px}
+.report .base-facets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 28px}
+.report .base-facets.is-cameras{grid-template-columns:repeat(3,minmax(0,1fr));margin-top:22px}
+.report .base-facet{margin:0;min-width:0}
+.report .base-facet figcaption{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 10px;font-size:14px}
+.report .base-facet figcaption span,.report .base-axis{color:var(--muted)}
+.report .base-bars{display:flex;height:120px;margin-top:6px;border-bottom:1px solid #b9c7d4}
+.report .base-facet.is-small .base-bars{height:64px}
+.report .base-bars span{flex:1;min-width:0;display:flex;align-items:flex-end;justify-content:center;padding:0 1px}
+.report .base-bars i{width:100%;max-width:24px;border-radius:4px 4px 0 0;background:#b4c2cf}
+.report .base-bars .is-traced i{background:var(--blue)}
+.report .base-bars .is-day{background:#e6edf4}
+.report .base-axis{display:flex;justify-content:space-between;font-size:12px}
+@media(max-width:700px){.report .base-facets,.report .base-facets.is-cameras{grid-template-columns:minmax(0,1fr)}}

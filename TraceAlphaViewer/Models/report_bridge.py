@@ -233,6 +233,8 @@ class ReportBridge:
                 register_sources({'context': sample.get('proofs', [])}, 'ROBOT_PICK', 0)
         outcomes = payload.get('robot_outcomes') or {}
         omega_examples = chain(outcomes.get('examples', {}).values(),
+                               (family['examples'] for family in
+                                outcomes.get('destination_breakdowns', {}).get('returned', {}).values()),
                                (family['examples'] for family in outcomes.get('unknown_followups', {}).values()))
         for rows in omega_examples:
             for sample in rows:

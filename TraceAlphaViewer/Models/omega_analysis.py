@@ -25,8 +25,8 @@ _CREATE = re.compile(r"Cr\S*ation de la boite .*?\bIdA:(\d+)\b", re.I)
 _MAP = re.compile(r'IdA=(\d+)-(\d+) IdB=(\d+)\b')
 _LOAD = re.compile(r'IDb:(\d+)\(([^)]+)\)', re.I)
 _STOCK = re.compile(r'ajout d.tail boite dans goul\.:\s+([A-Z]\d+)\s+\S+\s+id:R-(\d+)\b', re.I)
-_PUT = re.compile(r'GRIPPER PUTE 1x .*?Code:(\S+) .*face:\d+ ([A-K]\d+)\s*$', re.I)
-_SHELF_PUT = re.compile(r'GRIPPER PUTE (\d+)x .*?Code:(\S+) .*face:\d+ ([A-K]\d+)\s*$', re.I)
+_SHELF_ADDRESS = re.compile(r'\bface:\d+\s+([A-Z]\d+)\s*$', re.I)
+_AUTOMATE_ADDRESS = re.compile(r'\b([A-Z]\d+-\d+)\b', re.I)
 _GET = re.compile(r'GRIPPER GET(?:\s+\[[^\]]+\])?\s+(\d+)x\b', re.I)
 _GRIPPER_CONTENT = 'avant op. PacksOnGripper:'
 _PACK = re.compile(r'\[\d+-([^\[(]+(?:\[[^\]]+\])?)\(\d+x\d+x(\d+)\b')
@@ -34,16 +34,21 @@ _EMPTY = re.compile(r"demande au gripper de vider tous ces produits .*sortie (\d
 _ROBOT_RETURN = "vide toutes ces boites dans la 'zone de retour'"
 _ACK = re.compile(r"rep\s*=\s*'OK'", re.I)
 _REPLY = re.compile(r'\brep\s*=')
-_PUT_READ = re.compile(r'\(PUTE\):\s*[1-9]\d*x\d+x[1-9]\d*', re.I)
-_PUT_LENGTH = re.compile(r'\(PUTE\):\s*\d+x\d+x(\d+)', re.I)
-_EMPTY_COMMAND = re.compile(r'\bGRIPPER EMPTY(?:-[A-Z]+)?\s+1x\b', re.I)
-_EMPTY_LENGTH = re.compile(r'-->\s*[1-9]\d* mm de boite\(s\) vu', re.I)
+_PUT_LENGTH = re.compile(r'\(PUTE\):\s*(\d+)x\d+x(\d+)', re.I)
+_EMPTY_LENGTH = re.compile(r'-->\s*([1-9]\d*) mm de boite\(s\) vu', re.I)
 _EMPTY_ZERO = re.compile(r'Aucune boite vue par la fonction EMPTY|-->\s*0 mm de boite\(s\) vu', re.I)
 _MEASURE = re.compile(r'SAE:demande mesure boite .*?\bid=(\d+)\b', re.I)
 _MEASURE_UPDATE = re.compile(r'MAJ des dimensions de la boite sur le gripper \(id:(\d+) idA:(\d+)\b', re.I)
 _MEASURE_OK = re.compile(r'dimensions \(lxHxL\) correctes \(mesure-BdD\) dl=(-?\d+) dH=(-?\d+) dL=(-?\d+)', re.I)
 _TURN_OK = 'fin retournement boite sur le plateau tournant (Ok)'
 _TURN_ERROR = 'défaut sur le PLATEAU TOURNANT'
+_RETURN_REASONS = {
+    'dimensions': re.compile(r'dimensions?\s*(?:\(lxHxL\))?\s*(?:incorrectes?|non conformes?|hors tol[eé]rance)', re.I),
+    'measure_failed': re.compile(r'(?:re)?mesure (?:impossible|en [eé]chec|non valide\b|[eé]chou[eé]e)'
+                                 r'|[eé]chec (?:de la )?(?:re)?mesure\b', re.I),
+    'unreadable': re.compile(r'code[- ]?barres? (?:illisible|non lu)\b', re.I),
+    'oversize': re.compile(r'trop large/haut|hors gabarit', re.I),
+}
 _LIMIT = re.compile(r'trop large/haut \(l=(\d+)/(\d+) h=(\d+)/(\d+)\)', re.I)
 _PRIVATE_TAIL = re.compile(r'\b(?:lot|sn|dp|di):', re.I)
 _PRODUCT_CODE = re.compile(r'\b\d{9,}\b')
@@ -56,6 +61,7 @@ _POST_PICK_WINDOW = 1200
 _COMMAND_WINDOW = 450
 _FOLLOWUP_COMMAND = re.compile(r'\bGRIPPER\s+(PUTE|PUTA|EMPTY(?:-[A-Z]+)?)\s+(\d+)x\b', re.I)
 _FOLLOWUP_ERROR = re.compile(r'\b(?:err(?:eur)?|d[eé]faut|[eé]chec)\s+(?:(?:lors\s+)?(?:de|du)\s+)?(?:d[eé]placement|mouvement|positionnement)\b', re.I)
+_PUT_ERROR = re.compile(r'\b(?:err(?:eur)?|d[eé]faut|[eé]chec|NOK)\b.*?\b(PUT[EA])\b|\b(PUT[EA])\b.*?\b(?:err(?:eur)?|d[eé]faut|[eé]chec|NOK)\b', re.I)
 _FOLLOWUP_CODE = re.compile(r'\bCode:(\S+)', re.I)
 _OTHER_COMMAND = re.compile(r'\bGRIPPER\s+([A-Z]+(?:-[A-Z]+)?)\b')
 _REPASS_WINDOW = 30 * 60 * 10
@@ -208,13 +214,19 @@ def _omega_source(path, name):
             decisions.append((tuple(map(int, decision.groups())), tick, _observation(name, line, tick, raw)))
         if _FOLLOWUP_ERROR.search(raw):
             movement.append((line, raw, tick, epoch))
-        if any(part in raw for part in (
+        if _PUT_ERROR.search(raw) or any(part in raw for part in (
                 'T5-DEL-PACK', _GRIPPER_LOAD, 'ajout d', 'GRIPPER ', 'rep =',
                 'rep=', '(PUTE)', _GRIPPER_CONTENT, 'sortie ', 'Rejet-T-Alpha', _ROBOT_RETURN,
                 'mm de boite(s) vu', 'Aucune boite vue par la fonction EMPTY', 'SAE:demande mesure',
                 'dimensions de la boite sur le gripper', 'dimensions (lxHxL) correctes',
                 _TURN_OK, _TURN_ERROR, 'OUVERTURE DE LA TRACE', 'FERMETURE DE LA TRACE')):
             events.append((line, raw, tick, epoch))
+        elif picks and picks[-1]['epoch'] == epoch and ('mesure' in raw.lower() or 'dimension' in raw.lower()):
+            # Ne pas intercaler ces observations entre une commande et son acquittement.
+            for kind in ('dimensions', 'measure_failed'):
+                if _RETURN_REASONS[kind].search(raw):
+                    picks[-1].setdefault('measure_issues', []).append((len(events), kind, (line, raw, tick)))
+                    break
     return events, picks, inventory, pickup_positions, decisions, movement
 
 
@@ -232,53 +244,42 @@ def _candidates(alpha_by_key, omega):
             and abs(row['tick'] - tick) <= _PICK_CLOCK_TOLERANCE]
 
 
-def _after_command(rows, index, stop, used_for):
-    start = rows[index][2]
-    for l in range(index + 1, stop):
-        line, raw, tick, _ = rows[l]
-        if 'GRIPPER ' in raw or tick is not None and start is not None and tick - start > _COMMAND_WINDOW:
-            break
-        if not _REPLY.search(raw):
-            continue
-        if not _ACK.search(raw):
-            break
-        for proof in range(l + 1, stop):
-            if rows[proof][0] - line > 16 or 'GRIPPER ' in rows[proof][1]:
-                break
-            text = rows[proof][1]
-            if (used_for == 'stored' and _PUT_READ.search(text)
-                    or used_for != 'stored' and _EMPTY_LENGTH.search(text)):
-                return l, proof
-        break
-    return None
-
-
-def _command_reply(rows, index, stop):
+def _command_end(rows, index, stop):
     start = rows[index][2]
     epoch = rows[index][3]
     for position in range(index + 1, stop):
         _, text, tick, region = rows[position]
-        if (region != epoch or 'GRIPPER ' in text or _GRIPPER_LOAD in text
+        if (region != epoch or _OTHER_COMMAND.search(text) and not _PUT_ERROR.search(text)
+                or _GRIPPER_LOAD in text or _ROBOT_RETURN in text or _EMPTY.search(text)
                 or start is not None and tick is not None and tick - start > _COMMAND_WINDOW):
-            return None
-        if _REPLY.search(text):
             return position
-    return None
+    return stop
+
+
+def _command_reply(rows, index, stop):
+    return next((position for position in range(index + 1, _command_end(rows, index, stop))
+                 if _REPLY.search(rows[position][1])), None)
 
 
 def _packs_before_reply(rows, command, reply):
-    return next((_PACK.findall(rows[index][1]) for index in range(command + 1, reply)
+    return next(((index, _PACK.findall(rows[index][1])) for index in range(command + 1, reply)
                  if _GRIPPER_CONTENT in rows[index][1]), None)
 
 
-def _shelf_deposits(data):
-    """Lie un PUT à la charge complète prédite par les GET et observée avant la commande."""
+def _track_gripper(data):
+    """Suit la charge par IdB jusqu’à une dépose établie ou à la perte d’attribution."""
     rows, picks, *_ = data
     by_index = {pick['index']: pick for pick in picks}
     carried, anchors, deposits, pickups, followups = {}, {}, {}, {}, {}
+    failures = {}
     loaded = {}
     previous_epoch = None
+    eof = len(rows)
+    if rows and 'FERMETURE DE LA TRACE' in rows[-1][1]:
+        eof -= 1
     for index, (_, raw, tick, epoch) in enumerate(rows):
+        if index == eof:
+            break
         if epoch != previous_epoch:
             loaded = {}
             carried.clear()
@@ -293,8 +294,9 @@ def _shelf_deposits(data):
                 anchors.clear()
                 loaded = {}
                 continue
-            observed = _packs_before_reply(rows, index, reply)
-            if Counter(cip for cip, _ in observed or []) != Counter(cip for cip, _, _ in carried.values()):
+            snapshot = _packs_before_reply(rows, index, reply)
+            observed = snapshot[1] if snapshot else []
+            if Counter(cip for cip, _ in observed) != Counter(cip for cip, _, _ in carried.values()):
                 carried.clear()
                 anchors.clear()
             if carried.keys() & loaded.keys():
@@ -306,55 +308,127 @@ def _shelf_deposits(data):
             if tick is not None and box[0] == pick['loaded'].get(pick['id_b']):
                 anchors[pick['id_b']] = pick
                 pickups[index] = [box[1], box[2]]
-        if (operation := _FOLLOWUP_COMMAND.search(raw)) and carried and anchors:
-            reply = _command_reply(rows, index, len(rows))
-            code = _FOLLOWUP_CODE.search(raw)
-            selected = [id_b for id_b, box in carried.items() if not code or box[0] == code[1]]
-            observed = _packs_before_reply(rows, index, reply) if reply is not None else None
-            charge_confirmed = observed is not None and Counter(cip for cip, _ in observed) == Counter(
-                box[0] for box in carried.values())
-            if len(selected) == int(operation[2]) and (len(carried) == 1 or charge_confirmed):
-                for id_b in selected:
-                    anchor = anchors.get(id_b)
-                    if anchor and tick is not None and 0 <= tick - anchor['tick'] <= _POST_PICK_WINDOW:
-                        followups.setdefault(anchor['index'], (operation[1].upper().split('-')[0], index, reply))
-        if 'GRIPPER ' not in raw or not any(token in raw for token in (' PUTE', ' PUTA', ' EMPTY')):
+        if added := _STOCK.search(raw):
+            id_b = int(added[2])
+            anchor = anchors.pop(id_b, None)
+            if anchor and tick is not None and tick >= anchor['tick']:
+                deposits[anchor['index']] = 'stored', added[1], 'stock', [index], None
+            carried.pop(id_b, None)
+        if (command := _OTHER_COMMAND.search(raw)) and not _PUT_ERROR.search(raw):
+            if command[1] not in ('GET', 'MT', 'IDENTIFYPACK') and not _FOLLOWUP_COMMAND.search(raw):
+                carried.clear()
+                anchors.clear()
+                loaded = {}
+        if not carried or not (operation := _FOLLOWUP_COMMAND.search(raw)):
             continue
-        if put := _SHELF_PUT.search(raw):
-            reply = _command_reply(rows, index, len(rows))
-            # Le code choisit la commande, les IdB restent ceux suivis depuis les GET.
-            selected = [id_b for id_b, box in carried.items() if box[0] == put[2]]
-            if reply is not None and _ACK.search(rows[reply][1]) and len(selected) == int(put[1]):
-                observed = _packs_before_reply(rows, index, reply)
-                confirmed = _after_command(rows, index, len(rows), 'stored')
-                if (observed and confirmed
-                        and Counter(cip for cip, _ in observed) == Counter(box[0] for box in carried.values())):
-                    length = int(_PUT_LENGTH.search(rows[confirmed[1]][1])[1])
-                    sizes = [int(size) for cip, size in observed if cip == put[2]]
-                    if len(sizes) == 1 or length > sum(sizes) - min(sizes):
-                        for id_b in selected:
-                            pick = anchors.pop(id_b, None)
-                            if pick and tick is not None and pick['tick'] is not None and 0 <= tick - pick['tick'] <= _POST_PICK_WINDOW:
-                                deposits[pick['index']] = (put[3], [index, *confirmed])
-                            del carried[id_b]
-                        loaded = {}
-                        continue
-        # Une dépose intermédiaire impose une nouvelle observation du contenu au prochain GET.
+        kind = operation[1].upper().split('-')[0]
+        stop = _command_end(rows, index, eof)
+        reply = next((j for j in range(index + 1, stop) if _REPLY.search(rows[j][1])), None)
+        snapshot = _packs_before_reply(rows, index, reply if reply is not None else stop)
+        observed = snapshot[1] if snapshot else None
+        charge_confirmed = (observed is not None and Counter(cip for cip, _ in observed)
+                            == Counter(box[0] for box in carried.values()))
+        # Le code sélectionne dans la charge déjà identifiée par IdB.
+        code = _FOLLOWUP_CODE.search(raw)
+        selected = [id_b for id_b, box in carried.items() if not code or box[0] == code[1]]
+        out = _EMPTY.search(rows[index - 1][1]) if index else None
+        robot_return = index > 0 and _ROBOT_RETURN in rows[index - 1][1]
+        full_empty = kind == 'EMPTY' and rows[index - 1][3] == epoch and (out or robot_return)
+        if full_empty:
+            selected = list(carried)
+        quantity_matches = full_empty or len(selected) == int(operation[2])
+        if not quantity_matches or not (charge_confirmed or observed is None and len(carried) == 1):
+            carried.clear()
+            anchors.clear()
+            loaded = {}
+            continue
+
+        linked = [anchors[id_b]['index'] for id_b in selected if id_b in anchors
+                  and tick is not None and tick >= anchors[id_b]['tick']]
+        proofs = [index]
+        if snapshot:
+            proofs.append(snapshot[0])
+        if reply is not None:
+            proofs.append(reply)
+        error = next((j for j in range(index + 1, stop)
+                      if (match := _PUT_ERROR.search(rows[j][1]))
+                      and (match[1] or match[2]).upper() == kind), None)
+        ok = reply is not None and bool(_ACK.search(rows[reply][1]))
+        if kind in ('PUTE', 'PUTA') and (error is not None or reply is not None and not ok):
+            if error is not None:
+                proofs.append(error)
+            for pick_index in linked:
+                failures[pick_index] = kind, tick, proofs
+            continue
+
+        for pick_index in linked:
+            followups[pick_index] = kind, index, reply
+        category, destination, subtype = 'stored', '', kind
+        if kind == 'PUTE':
+            address = _SHELF_ADDRESS.search(raw)
+            destination = address[1] if address else 'Étagère du robot'
+        elif kind == 'PUTA':
+            address = _AUTOMATE_ADDRESS.search(raw)
+            destination = address[1] if address else 'Automate'
+        elif full_empty:
+            proofs.insert(0, index - 1)
+            destination = out[1] if out else 'Zone de retour robot'
+            category = ('returned' if destination == '99' else 'ejected') if out else 'omega_return'
+            if category == 'returned' and len(carried) > 1:
+                subtype = 'undetermined'
+            if category == 'returned' and index > 1 and 'Rejet-T-Alpha' in rows[index - 2][1]:
+                proofs.insert(0, index - 2)
+
+        read_pattern = {'PUTE': _PUT_LENGTH, 'EMPTY': _EMPTY_LENGTH}.get(kind)
+        reading = None
+        if ok and read_pattern:
+            for j in range(reply + 1, stop):
+                if match := read_pattern.search(rows[j][1]):
+                    length = int(match[1])
+                    if kind == 'PUTE' and length:
+                        length = int(match[2])
+                    reading = j, length
+                    break
+        zero_empty = kind == 'EMPTY' and ok and next((j for j in range(reply + 1, stop)
+                                                     if _EMPTY_ZERO.search(rows[j][1])), None)
+        sizes = [int(size) for cip, size in observed or [] if full_empty or not code or cip == code[1]]
+        if reading:
+            proofs.append(reading[0])
+        consistent = not reading or reading[1] > (sum(sizes) - min(sizes) if sizes else 0)
+        if ok and destination and consistent and (kind != 'EMPTY' or reading and not zero_empty):
+            for pick_index in linked:
+                prior = failures.get(pick_index)
+                reason = f'{prior[0]}_failed' if category == 'omega_return' and prior else subtype
+                history = prior[2] if prior else []
+                deposits[pick_index] = category, destination, reason, [*history, *proofs], (kind, tick)
+            for id_b in selected:
+                anchors.pop(id_b, None)
+                del carried[id_b]
+            loaded = {}
+            continue
+        if zero_empty:
+            for pick_index in linked:
+                followups[pick_index] = 'EMPTY', index, reply, zero_empty
+        if reply is None and stop == eof:
+            break
+        # La charge après une dépose indéterminée ne peut plus être attribuée.
         carried.clear()
         anchors.clear()
         loaded = {}
-    return deposits, pickups, followups
+    return deposits, pickups, followups, failures, {pick['index'] for pick in anchors.values()}
 
 
-def _outcome(name, data, order, pick, deposits=None, pickups=None, followups=None):
+def _outcome(name, data, order, pick, tracked_gripper):
+    deposits, pickups, followups, failures, open_picks = tracked_gripper
     rows, picks, stock, positions, _, movement = data
     i, id_b, epoch, tick = (pick[key] for key in ('index', 'id_b', 'epoch', 'tick'))
     end = picks[order+1]['index'] if order+1 < len(picks) else len(rows)
     stop = end
     category, destination, terminal = 'unknown', '', []
-    attempted = []
-    zero_empty = None
-    put_refused = False
+    subtype = command_key = None
+    failure = failures.get(i)
+    tracked = followups.get(i)
+    zero_empty = tracked[3] if tracked and len(tracked) > 3 else None
     alone = (id_b is not None and set(pick['loaded']) == {id_b}
              and (order == 0 or picks[order-1]['index'] < pick['load_index']))
     for j in range(i + 1, end):
@@ -363,7 +437,9 @@ def _outcome(name, data, order, pick, deposits=None, pickups=None, followups=Non
                 or _GRIPPER_LOAD in raw and set(int(b) for b, _ in _LOAD.findall(raw)) != {id_b}):
             stop = j
             break
-    if id_b:
+    if i in deposits:
+        category, destination, subtype, terminal, command_key = deposits[i]
+    elif id_b:
         later = positions[epoch, id_b]
         j = bisect_right(later, i)
         same = later[j] if j < len(later) else len(rows)
@@ -371,43 +447,22 @@ def _outcome(name, data, order, pick, deposits=None, pickups=None, followups=Non
                       if i < j < same and t is not None and 0 <= t - tick <= _POST_PICK_WINDOW), None)
         if found:
             j, destination = found
-            category, terminal = 'stored', [j]
-    if not terminal and i in (deposits or {}):
-        destination, terminal = deposits[i]
-        category = 'stored'
-    for j in range(i + 1, stop):
-        if terminal or not alone:
-            break
-        raw = rows[j][1]
-        put = _PUT.search(raw)
-        out = _EMPTY.search(raw)
-        if put and put[1] == pick['loaded'][id_b]:
-            attempted.append(j)
-            if confirmed := _after_command(rows, j, stop, 'stored'):
-                category, destination, terminal = 'stored', put[2], [j, *confirmed]
-            elif (reply := _command_reply(rows, j, stop)) is not None:
-                attempted.append(reply)
-                put_refused = not _ACK.search(rows[reply][1])
-        elif (out or _ROBOT_RETURN in raw) and j + 1 < stop and _EMPTY_COMMAND.search(rows[j + 1][1]):
-            attempted.extend([j, j + 1])
-            if confirmed := _after_command(rows, j + 1, stop, 'ejected'):
-                destination = out[1] if out else 'Zone de retour robot'
-                category = ('returned' if destination == '99' else 'ejected') if out else 'omega_return'
-                terminal = [j, j + 1, *confirmed]
-                if category == 'returned' and j > i + 1 and 'Rejet-T-Alpha' in rows[j - 1][1]:
-                    terminal.insert(0, j - 1)
-            elif (reply := _command_reply(rows, j + 1, stop)) is not None:
-                attempted.append(reply)
-                zero_empty = next((position for position in range(reply + 1, stop)
-                                   if rows[position][0] - rows[reply][0] <= 16
-                                   and _EMPTY_ZERO.search(rows[position][1])), None)
-                if zero_empty is not None:
-                    attempted.append(zero_empty)
+            category, subtype, terminal = 'stored', 'stock', [j]
     requested = measured = correct = turned = turn_error = None
-    for j in range(i + 1, min(stop, terminal[0] + 1) if terminal and terminal[0] < stop else stop):
+    reasons = []
+    observations = []
+    for j in range(i + 1, min(stop, terminal[-1] + 1) if terminal else stop):
         raw = rows[j][1]
-        if (request := _MEASURE.search(raw)) and int(request[1]) == id_b:
-            requested = j
+        if category == 'returned' and alone and 'Rejet-T-Alpha' in raw:
+            for kind, pattern in _RETURN_REASONS.items():
+                if pattern.search(raw):
+                    reasons.append((j, kind))
+                    break
+        if request := _MEASURE.search(raw):
+            if int(request[1]) == id_b:
+                requested = j
+            elif category == 'returned':
+                subtype = 'undetermined'
         if (update := _MEASURE_UPDATE.search(raw)) and (int(update[1]), int(update[2])) == (id_b, pick['id_alpha']):
             measured = j
         if requested is not None and 'dimensions (lxHxL) correctes' in raw:
@@ -420,9 +475,38 @@ def _outcome(name, data, order, pick, deposits=None, pickups=None, followups=Non
                 turned = j
     remesured = requested is not None and measured is not None and correct is not None and requested < correct <= measured
     time_out = rows[terminal[-1]][2] if terminal else None
-    wanted = [*(pickups or {}).get(i, []), i, *terminal]
-    if category == 'unknown':
-        wanted.extend(attempted[-4:])
+    wanted = [*pickups.get(i, []), i, *terminal]
+    if category == 'returned':
+        # La sortie 99 établit le dépôt. Le motif exige une preuve distincte.
+        wanted.extend(j for j in (requested, correct, measured) if j is not None)
+        wanted.extend(j for j, _ in reasons)
+        if alone and requested is not None:
+            for position, kind, event in pick.get('measure_issues', []):
+                if requested < position <= min(stop, terminal[-1]) and event[2] is not None and (
+                        0 <= event[2] - tick <= _POST_PICK_WINDOW):
+                    observations.append(event)
+                    if not remesured or position > measured:
+                        reasons.append((position, kind))
+        if failure:
+            subtype = 'atypical'
+        elif subtype == 'undetermined' or not alone or terminal[0] >= stop:
+            subtype = 'undetermined'
+        elif reasons:
+            subtype = max(reasons, key=itemgetter(0))[1]
+        elif turn_error is not None:
+            subtype = 'turn_error'
+        elif remesured:
+            subtype = 'measured_turn' if turned is not None else 'measured'
+        elif requested is not None or measured is not None:
+            subtype = 'measure_unconfirmed'
+        elif turned is not None:
+            subtype = 'turned'
+        elif i in pickups:
+            subtype = 'no_operation'
+        else:
+            subtype = 'undetermined'
+    if zero_empty is not None:
+        wanted.append(zero_empty)
     if turned is not None:
         wanted.append(turned)
     if turn_error is not None:
@@ -430,16 +514,14 @@ def _outcome(name, data, order, pick, deposits=None, pickups=None, followups=Non
     if remesured:
         wanted.extend((requested, correct, measured))
     last_step = ('Vidage demandé, 0 mm détecté.' if zero_empty is not None else
-                 'Dépôt refusé par le gripper.' if put_refused else
+                 'Dépôt refusé par le gripper.' if failure else
                  'Remesure validée.' if remesured else
-                 'Dépôt demandé.' if attempted else
-                 'Prise acquittée par le gripper.' if i in (pickups or {}) else 'Prise enregistrée.')
+                 'Prise acquittée par le gripper.' if i in pickups else 'Prise enregistrée.')
     next_action = None
     if category == 'unknown':
-        tracked = (followups or {}).get(i)
         context_action = None
         # Le contexte seul ne rattache aucune commande à une boîte.
-        single_charge = alone and i in (pickups or {})
+        single_charge = alone and i in pickups
         first_error = bisect_right(movement, rows[i][0], key=lambda row: row[0])
         next_error = movement[first_error] if first_error < len(movement) else None
         if next_error and (next_error[3] != epoch or next_error[2] is None
@@ -461,11 +543,8 @@ def _outcome(name, data, order, pick, deposits=None, pickups=None, followups=Non
                 continue
             kind = command[1].upper().split('-')[0] if command else 'other'
             reply = _command_reply(rows, j, stop) if command or other_command else None
-            code = _FOLLOWUP_CODE.search(raw)
-            attributable = (measure and int(measure[1]) == id_b or
-                            single_charge and (turn or command and int(command[2]) == 1
-                            and (not code or code[1] == pick['loaded'][id_b])))
-            if attributable and (not tracked or j < tracked[1]):
+            attributable = measure and int(measure[1]) == id_b or single_charge and turn
+            if attributable and not tracked:
                 tracked = kind, j, reply
                 break
             if context_action is None:
@@ -475,13 +554,25 @@ def _outcome(name, data, order, pick, deposits=None, pickups=None, followups=Non
         else:
             error_is_attributed = single_charge
         action = tracked or context_action
-        if next_error and (error_is_attributed or not tracked) and (not action or next_error[0] < rows[action[1]][0]):
+        if failure:
+            kind, _, indices = failure
+            proofs = [rows[j] for j in sorted(set(indices))]
+            if next_error and proofs[0][0] < next_error[0] < proofs[-1][0]:
+                proofs.insert(1, next_error)
+            next_action = dict(kind=f'{kind}_failed', attributed=True,
+                               evidence=[_observation(name, line, stamp, text) for line, text, stamp, _ in proofs])
+        elif next_error and (error_is_attributed or not tracked) and (not action or next_error[0] < rows[action[1]][0]):
             line, text, stamp, _ = next_error
             next_action = dict(kind='movement_error', attributed=error_is_attributed,
                                evidence=[_observation(name, line, stamp, text)])
+        elif i in open_picks and (not tracked or tracked[2] is None or tracked[0] == 'other'):
+            indices = sorted({tracked[1], len(rows)-1}) if tracked else [len(rows)-1]
+            next_action = dict(kind='end_of_trace', attributed=True,
+                               evidence=[_observation(name, line, stamp, raw)
+                                         for line, raw, stamp, _ in (rows[j] for j in indices)])
         elif action:
-            kind, index, reply = action
-            proofs = [rows[j] for j in (index, reply) if j is not None]
+            kind, index, reply, *extra = action
+            proofs = [rows[j] for j in (index, reply, *extra) if j is not None]
             if reply is not None and next_error and rows[index][0] < next_error[0] < rows[reply][0]:
                 proofs.insert(1, next_error)
             elif reply is None and next_error and rows[index][0] < next_error[0]:
@@ -493,11 +584,12 @@ def _outcome(name, data, order, pick, deposits=None, pickups=None, followups=Non
             next_action = dict(kind=kind, attributed=tracked is not None,
                                evidence=[_observation(name, line, stamp, text) for line, text, stamp, _ in proofs])
     return {'category': category, 'destination': destination, 'id_b': id_b,
+            'subtype': subtype, 'command_key': command_key, 'failure_key': failure[:2] if failure else None,
             'remesured': remesured, 'plateau': turned is not None, 'plateau_error': turn_error is not None,
             'at': time_out, 'tick': tick, 'last_step': last_step,
             'next_action': next_action,
-            'proof': [_observation(name, rows[j][0], rows[j][2], rows[j][1])
-                      for j in sorted(set(wanted))]}
+            'proof': [_observation(name, line, stamp, text) for line, text, stamp in
+                      sorted([rows[j][:3] for j in set(wanted)] + observations, key=itemgetter(0))]}
 
 
 def _summarize_thresholds(measurements, limits, decisions):
@@ -542,7 +634,12 @@ def _companion_files(sources, manual_paths):
             continue
     for path in sorted(paths - source_paths, key=lambda path: str(path).casefold()):
         try:
-            if path in manual or looks_like_omega(path):
+            # Les lots SAV séparent les deux familles même sans en-tête Oméga.
+            sav_omega = (path.name.casefold().startswith('tracomega')
+                         and not path.name.casefold().startswith('tracomegaperm')
+                         and path.parent.name == 'Omega' and path.parent.parent in roots
+                         and any(src.parent == path.parent.parent / 'Alpha' for src in source_paths))
+            if path in manual or sav_omega or looks_like_omega(path):
                 yield path, path in manual
         except OSError:
             continue
@@ -609,7 +706,7 @@ def _repass_chains(picks, readings, returned_count):
 
 def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True):
     from Models.trace_archive import archive_root
-    """Produit uniquement les totaux et les preuves bornées destinés au rapport."""
+    """Conserve tous les retours Alpha et des exemples bornés pour les autres issues."""
     companions = list(_companion_files(sources, manual_paths))
     if not companions and not include_alpha_only:
         return None
@@ -667,11 +764,11 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True):
             if manual:
                 issues.append(f'Aucune prise Alpha retrouvée dans {path.name}')
             continue
-        deposits, pickups, followups = _shelf_deposits(data)
+        tracked_gripper = _track_gripper(data)
         for order, pick, alpha in pairings:
             if alpha['channel'] is None:
                 alpha.setdefault('observed_channels', set()).add(pick['channel'])
-            matches[alpha['line']].append(_outcome(name, data, order, pick, deposits, pickups, followups))
+            matches[alpha['line']].append(_outcome(name, data, order, pick, tracked_gripper))
         files.append(name)
         decisions.extend(data[4])
 
@@ -692,14 +789,17 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True):
             compatible = {(p['id_b'], p['tick']) for p in choices}
             proven = [p for p in choices if p['category'] != 'unknown']
             specific = {(p['category'], p['destination']) for p in proven}
-            if (len(channels[alpha['source']]) <= 1 and len(compatible) == 1 and len(specific) <= 1):
+            failed_commands = {p['failure_key'] for p in choices if p['failure_key']}
+            contradictory = any(p['command_key'] in failed_commands for p in proven)
+            if (len(channels[alpha['source']]) <= 1 and len(compatible) == 1
+                    and len(specific) <= 1 and not contradictory):
                 proof = max(proven or choices, key=lambda p: len(p['proof']))
                 category = proof['category']
         counts[category] += 1
         alpha.update(category=category, outcome=proof)
         if category == 'unknown' and proof:
             actions = [choice['next_action'] for choice in choices if choice['next_action']]
-            linked = [action for action in actions if action['attributed']]
+            linked = [action for action in actions if action['attributed'] and action['kind'] != 'end_of_trace']
             if len({action['kind'] for action in linked}) > 1:
                 alpha['next_action'] = dict(max(linked, key=lambda action: len(action['evidence'])), attributed=False)
             elif actions:
@@ -711,6 +811,7 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True):
     repasses, successors = _repass_chains(picks, readings, counts['returned'])
     picks_by_line = {pick['line']: pick for pick in picks}
     unknown_followups = {}
+    destination_breakdowns = {}
     for alpha in reversed(picks):
         category, proof = alpha['category'], alpha['outcome']
         action = alpha.get('next_action')
@@ -718,20 +819,33 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True):
         if category == 'unknown':
             kind = action['kind'] if action and action['attributed'] else 'unattributed'
             family = unknown_followups.setdefault(kind, dict(count=0, examples=[]))
+        elif category in ('stored', 'omega_return', 'returned'):
+            groups = destination_breakdowns.setdefault(category, {})
+            family = groups.setdefault(proof['subtype'], dict(count=0, examples=[]))
+        if family is not None:
             family['count'] += 1
-        if len(examples[category]) >= _PROOF_LIMIT and (family is None or len(family['examples']) >= _PROOF_LIMIT):
+        if category != 'returned' and len(examples[category]) >= _PROOF_LIMIT and (
+                family is None or len(family['examples']) >= _PROOF_LIMIT):
             continue
         sample = {key: alpha[key] for key in ('line', 'source_line', 'file', 'time', 'id_alpha')}
+        if category in ('returned', 'unknown'):
+            sample['alpha_proof'] = [{'file': alpha['file'], 'line': alpha['source_line'],
+                                      'time': alpha['time'], 'text': alpha['proof_text']}]
         if proof:
             sample.update((key, proof[key]) for key in ('destination', 'id_b', 'remesured', 'plateau',
                                                         'plateau_error', 'proof', 'last_step'))
-            if (reading := successors.get(alpha['line'])) and (later := picks_by_line.get(reading.get('pick_line'))):
-                sample['repass'] = {key: later[key] for key in ('id_alpha', 'time', 'line')}
+            if category == 'returned':
+                reading = successors.get(alpha['line'])
+                later = picks_by_line.get(reading.get('pick_line')) if reading else None
+                sample['after_return'] = later['category'] if later else 'read' if reading else 'unlinked'
+                if later:
+                    sample['repass'] = {key: later[key] for key in ('id_alpha', 'time', 'line')}
+                elif reading:
+                    sample['repass'] = dict(id_alpha=reading['id_alpha'], time=reading['proof']['time'],
+                                            line=reading['proof']['alpha_line'])
         if category == 'unknown':
             if action:
                 sample['next_action'] = action
-            sample['alpha_proof'] = [{'file': alpha['file'], 'line': alpha['source_line'],
-                                      'time': alpha['time'], 'text': alpha['proof_text']}]
             if 'authorization' in alpha:
                 sample['alpha_proof'].append(alpha['authorization'])
             if not proof and (choices := matches.get(alpha['line'])):
@@ -739,16 +853,19 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True):
                 sample['proof'] = max(choices, key=lambda choice: len(choice['proof']))['proof'][:3]
         if len(examples[category]) < _PROOF_LIMIT:
             examples[category].append(sample)
-        if family is not None and len(family['examples']) < _PROOF_LIMIT:
+        if family is not None and (category == 'returned' or len(family['examples']) < _PROOF_LIMIT):
             family['examples'].append(sample)
+    for family in destination_breakdowns.get('returned', {}).values():
+        family['examples'].sort(key=lambda row: picks_by_line[row['line']]['tick'], reverse=True)
     permissions = [dict(proof, id_alpha=alpha['id_alpha'],
                         alpha_line=alpha['line'] - alpha['source_line'] + proof['line'])
                    for alpha in picks if (proof := alpha.get('authorization'))]
     permissions.sort(key=lambda proof: -proof['alpha_line'])
     return {'picks': len(picks), 'covered': covered, 'counts': counts, 'files': files,
-            'unknown_followups': unknown_followups,
+            'unknown_followups': unknown_followups, 'destination_breakdowns': destination_breakdowns,
             'issues': issues, 'examples': dict(examples) if covered else {},
             '_alpha_pick_sources': pick_sources,
+            '_alpha_destinations': [(alpha['id_alpha'], alpha['category']) for alpha in picks],
             'stored_remeasured': remeasure_count, 'stored_plateau': plateau_count,
             'stored_remeasured_without_plateau': remesure_alone, 'repass_count': repasses['linked_returns'],
             'repasses': repasses,

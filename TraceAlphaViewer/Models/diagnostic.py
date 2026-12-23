@@ -1029,7 +1029,8 @@ def _build_text_pattern_incidents(
             confidence=str(rule.get('confidence', '')),
             event_lines=[line_num for line_num, _, _ in matched],
         ))
-    return incidents
+    from Models.alpha_messages import build_message_incidents
+    return incidents + build_message_incidents(line_states, trace_origin)
 
 
 def _build_robot_drain_incidents(line_states, trace_origin=None, trace_bounds=None, trace_metadata_output=None,

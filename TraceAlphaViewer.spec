@@ -37,7 +37,7 @@ analysis = Analysis(
         (str(report), 'report_app/out'),
         (str(app / 'report_app' / 'public'), 'report_app/public'),
     ] + accelerated_data,
-    hiddenimports=['Models.loading_worker', 'msgpack', 'tkinter', '_tkinter', *MODULES],
+    hiddenimports=['Models.loading_worker', '_build_version', '_build_secret', 'msgpack', 'tkinter', '_tkinter', *MODULES],
     excludes=['numpy'],
 )
 archive = PYZ(analysis.pure)

@@ -7,6 +7,12 @@ if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--loading-w
     main(sys.argv[2])
     raise SystemExit(0)
 
+# Mise à jour : le nouvel exécutable remplace l'ancien puis le relance, sans interface.
+if __name__ == '__main__' and len(sys.argv) == 4 and sys.argv[1] == '--install-update':
+    from Models.self_update import install
+    install(sys.argv[2], int(sys.argv[3]))
+    raise SystemExit(0)
+
 import customtkinter as ctk
 from Views.BaseView import BaseView
 from Views.accueilView import AccueilView
@@ -24,8 +30,41 @@ class TraceAlphaViewer(ctk.CTk):
         self._apply_view_geometry()
         self.configure(fg_color='#12121f')
 
+        # Seule l'application réelle relève le serveur SAV, jamais les validations.
+        AccueilView.monitor_inbox = sys.argv[1:] != ['--validate-startup']
+        self.update_offer = None
         self.main_view: BaseView = AccueilView(self)
         self.main_view.show()
+        if AccueilView.monitor_inbox:
+            self._check_update()
+
+    def _check_update(self):
+        """Relevé du SAV hors du thread UI ; la proposition s'affiche sur l'accueil."""
+        import threading
+        from Models import self_update
+
+        found = []
+
+        def run():
+            self_update.cleanup()
+            try:
+                found.append(self_update.check())
+            except Exception:
+                found.append(None)
+
+        def wait():
+            if not found:
+                self.after(500, wait)
+            elif found[0] is not None:
+                self._offer_update(found[0])
+        threading.Thread(target=run, name='Mise à jour TraceAlphaViewer', daemon=True).start()
+        self.after(500, wait)
+
+    def _offer_update(self, offer):
+        self.update_offer = offer
+        show = getattr(self.main_view, 'show_update', None)
+        if show:
+            show(offer)
 
     def _fit_screen_limits(self):
         scale = self._get_window_scaling()

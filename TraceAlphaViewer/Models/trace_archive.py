@@ -2,6 +2,7 @@
 import ctypes
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 from tempfile import TemporaryDirectory, gettempdir
@@ -15,6 +16,7 @@ from Models.trace_import import (check_cancelled, import_work_directory, publish
 
 ARCHIVE_SUFFIXES = {'.zip', '.rar'}
 TRACE_SUFFIXES = {'.old', '.txt'}
+_ALPHA_DATABASE = re.compile(r'BASEALPHA.*\.MDB', re.I)
 _PREFIX = 'TraceAlphaViewer-extraction-'
 _READY = '.archive-validee'
 _BLOCK = 1024 * 1024
@@ -62,7 +64,8 @@ def _write_entry(root, seen, name, directory, regular, read, cancel, advance):
         seen[prefix_key] = prefix, is_directory
     if not directory and not regular:
         raise ValueError('L’archive contient un lien ou un fichier spécial.')
-    if directory or Path(parts[-1]).suffix.casefold() not in TRACE_SUFFIXES:
+    if directory or not (Path(parts[-1]).suffix.casefold() in TRACE_SUFFIXES
+                         or _ALPHA_DATABASE.fullmatch(parts[-1])):
         return
     path = root.joinpath(*parts)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -159,7 +162,7 @@ def _extract_rar(path, root, cancel, advance):
         lib.archive_read_free(archive)
 
 
-def extract_trace_archive(path, cancel, progress=None, *, destination=None):
+def extract_trace_archive(path, cancel, progress=None, *, destination=None, sav=False):
     from Models.folder_catalog import scan_source
     from Models.omega_analysis import looks_like_omega
 
@@ -187,6 +190,10 @@ def extract_trace_archive(path, cancel, progress=None, *, destination=None):
         identities = {}
         for candidate in root.rglob('*'):
             check_cancelled(cancel)
+            if sav and candidate.parent != root / 'Alpha':
+                continue
+            if candidate.suffix.casefold() == '.mdb':
+                continue
             if not candidate.is_file() or looks_like_omega(candidate, include_permanent=True):
                 continue
             source = scan_source(candidate, cancel_check=lambda: check_cancelled(cancel))

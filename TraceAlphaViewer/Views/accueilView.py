@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 import tkinter as tk
 from queue import Empty
@@ -82,13 +83,17 @@ def _collect_events(frames: list[MachineState]) -> list[MachineEvent]:
 
 
 class AccueilView(BaseView):
+    monitor_inbox = False
 
     def show(self) -> None:
         super().show()
         self._build()
         self._install_file_receiver()
+        if self._inbox is not None and self.monitor_inbox:
+            self._inbox.start()
 
     def hide(self) -> None:
+        self._stop_inbox()
         self._stop_file_receiver()
         super().hide()
         for w in self.winfo_children():
@@ -100,7 +105,7 @@ class AccueilView(BaseView):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
         header = ctk.CTkFrame(self, fg_color='transparent')
-        header.grid(row=0, column=0, sticky='ew', padx=32, pady=(24, 0))
+        header.grid(row=0, column=0, sticky='ne', padx=32, pady=(24, 0))
         self._usage_probe = SystemUsage()
         corner = self._resource_corner = ctk.CTkFrame(header, fg_color='transparent')
         corner.pack(side='right')
@@ -122,25 +127,30 @@ class AccueilView(BaseView):
         self._ram_quantity.pack(fill='x')
         self._update_usage()
         body = ctk.CTkFrame(self, fg_color='transparent')
-        body.grid(row=1, column=0, sticky='nsew', padx=32, pady=4)
+        # Le titre partage la hauteur des jauges, placées dans l'angle.
+        body.grid(row=0, column=0, rowspan=2, sticky='nsew', padx=32, pady=(20, 4))
+        header.lift()
         center = self._landing_content = ctk.CTkFrame(body, fg_color='transparent')
-        center.place(relx=0.5, rely=0.5, anchor='center')
-        ctk.CTkLabel(center, text='LECTURE   /   ANALYSE   /   DIAGNOSTIC',
-                     font=('Consolas', 10), text_color=UI_COLORS['accent'], height=18).pack()
-        ctk.CTkLabel(
+        center.pack(expand=True)
+        self._landing_tag = ctk.CTkLabel(center, text='LECTURE   /   ANALYSE   /   DIAGNOSTIC',
+                     font=('Consolas', 10), text_color=UI_COLORS['accent'], height=18)
+        self._landing_tag.pack()
+        self._landing_title = ctk.CTkLabel(
             center,
             text='TraceAlpha Viewer',
             font=('Segoe UI', 38, 'bold'),
             text_color='#f1f6fc',
-        ).pack(pady=(8, 0))
-        ctk.CTkLabel(center, text='Comprendre chaque mouvement.',
-                     font=('Segoe UI', 20), text_color='#a9bed1').pack(pady=(0, 6))
+        )
+        self._landing_title.pack(pady=(8, 0))
+        self._landing_subtitle = ctk.CTkLabel(center, text='Comprendre chaque mouvement.',
+                     font=('Segoe UI', 20), text_color='#a9bed1')
+        self._landing_subtitle.pack(pady=(0, 6))
         self._landing_intro = ctk.CTkLabel(center,
             text='Rejouez vos traces, suivez les boîtes et retrouvez les événements clés.',
             font=('Segoe UI', 12), text_color=UI_COLORS['dim'], height=22)
         self._landing_intro.pack()
-        self._signal_frame = ctk.CTkFrame(center, width=600, height=62, fg_color='transparent')
-        self._signal_frame.pack(fill='x', pady=(16, 22))
+        self._signal_frame = ctk.CTkFrame(center, width=600, height=44, fg_color='transparent')
+        self._signal_frame.pack(fill='x', pady=(8, 12))
         self._signal_frame.pack_propagate(False)
         signal = tk.Canvas(self._signal_frame, background=UI_COLORS['background'], highlightthickness=0, bd=0)
         signal.pack(fill='both', expand=True)
@@ -168,7 +178,7 @@ class AccueilView(BaseView):
                          text_color=UI_COLORS['text']).pack(side='left')
             ctk.CTkLabel(card, text=detail, font=('Segoe UI', 11), text_color=UI_COLORS['muted'],
                          anchor='w').pack(fill='x', padx=14, pady=(0, 8))
-            button = ctk.CTkButton(card, text=button_text, width=270, height=44,
+            button = ctk.CTkButton(card, text=button_text, width=270, height=30,
                 font=('Segoe UI', 13, 'bold' if primary else 'normal'),
                 fg_color=UI_COLORS['accent'] if primary else UI_COLORS['control'],
                 hover_color=UI_COLORS['accent_hover'] if primary else UI_COLORS['hover'],
@@ -176,27 +186,29 @@ class AccueilView(BaseView):
                 corner_radius=9, command=command)
             button.pack(padx=9, pady=(0, 12))
             self._open_buttons.append(button)
+        self._landing_compact = False
         self._receiving = False
         self._file_receiver = None
         self._intake_controls = None
+        self._inbox = self._inbox_cancel = None
         if os.name == 'nt':
             self._intake_controls = ctk.CTkFrame(center, fg_color='transparent')
             self._intake_controls.pack(fill='x', pady=(12, 0))
-            self._paste_button = ctk.CTkButton(self._intake_controls,
-                text='Coller une trace ou une archive (Ctrl+V)', width=260, height=32,
-                fg_color=UI_COLORS['control'], hover_color=UI_COLORS['hover'],
-                text_color=UI_COLORS['text'], command=self._paste_trace)
-            self._paste_button.pack()
             ctk.CTkLabel(self._intake_controls,
-                text='Déposez une trace .old/.txt sur cette fenêtre.',
+                text='Déposez une trace ou une archive ici, ou collez-la avec Ctrl+V.',
                 font=('Segoe UI', 11), text_color=UI_COLORS['muted']).pack()
             self._receive_status = ctk.CTkLabel(self._intake_controls, text='',
                 height=1, wraplength=540, text_color=UI_COLORS['accent'])
             self._receive_status.pack()
+            from Widgets.trace_inbox_panel import TraceInboxPanel
+            self._inbox = TraceInboxPanel(self, body, self._fetch_upload)
+            self._show_inbox(True)
+            body.bind('<Configure>', lambda event: self._fit_landing(event.height))
         self._landing_hint = ctk.CTkLabel(center,
             text='ÉTATS MACHINE     ·     PARCOURS DES BOÎTES     ·     RAPPORTS',
             font=('Consolas', 10), text_color='#71879d', height=22)
-        self._landing_hint.pack(pady=(18, 0))
+        if self._inbox is None:
+            self._landing_hint.pack(pady=(18, 0))
 
         self._progress_frame = ctk.CTkFrame(center, fg_color='#111f2f', corner_radius=12,
                                            border_width=1, border_color='#2a3c51')
@@ -252,10 +264,69 @@ class AccueilView(BaseView):
         ctk.CTkLabel(footline, text='●  Analyse locale', font=('Segoe UI', 11),
                      text_color='#7f9caa', height=18).pack(side='left')
 
+        from Models.self_update import current_version
         ctk.CTkLabel(
-            footline, text='Nitr0r & Superbobopo   /   v1.0',
+            footline, text=f'Nitr0r & Superbobopo   /   v{current_version() or "dev"}',
             font=('Segoe UI', 10), text_color='#7f93a9', height=18,
         ).pack(side='right')
+        self._footline = footline
+        self._update_button = None
+        if getattr(self.master, 'update_offer', None) is not None:
+            self.show_update(self.master.update_offer)
+
+    # ----- Mise à jour -----
+
+    def show_update(self, offer):
+        """Proposition discrète dans le pied de page ; rien ne change sans clic."""
+        if getattr(self, '_footline', None) is None or self._update_button is not None:
+            return
+        self._update_offer = offer
+        self._update_button = ctk.CTkButton(
+            self._footline, text=f'Mettre à jour · version {offer.version}', height=22, width=10,
+            font=('Segoe UI', 11, 'bold'), fg_color=UI_COLORS['accent'], hover_color=UI_COLORS['accent_hover'],
+            text_color=UI_COLORS['accent_text'], command=self._start_update)
+        self._update_button.pack(side='right', padx=(0, 14))
+
+    def _start_update(self):
+        from tkinter import messagebox
+        offer = self._update_offer
+        detail = f'\n\n{offer.notes}' if offer.notes else ''
+        if not messagebox.askyesno(
+                'TraceAlphaViewer', f'Installer TraceAlphaViewer {offer.version} ?{detail}\n\n'
+                'Le logiciel se ferme puis redémarre à jour. Une analyse en cours sera interrompue.',
+                parent=self):
+            return
+        self._update_button.configure(state='disabled', text='Téléchargement…')
+        import threading
+        from Models import self_update
+
+        def run():
+            try:
+                path = self_update.download(offer, lambda done, total: self.post_ui(self._update_progress, done, total))
+            except Exception as exc:
+                self.post_ui(self._update_failed, str(exc))
+                return
+            self.post_ui(self._update_ready, path)
+        threading.Thread(target=run, name='Téléchargement TraceAlphaViewer', daemon=True).start()
+
+    def _update_progress(self, done, total):
+        if self._update_button is not None:
+            self._update_button.configure(text=f'Téléchargement… {done * 100 // max(total, 1)} %')
+
+    def _update_failed(self, error):
+        from tkinter import messagebox
+        if self._update_button is not None:
+            self._update_button.configure(state='normal', text=f'Mettre à jour · version {self._update_offer.version}')
+        messagebox.showerror('TraceAlphaViewer', f'Mise à jour impossible : {error}', parent=self)
+
+    def _update_ready(self, path):
+        from Models import self_update
+        try:
+            self_update.launch_install(path)
+        except OSError as exc:
+            self._update_failed(str(exc))
+            return
+        self.master.destroy()
 
     def _draw_landing_signal(self, event):
         """Frise decorative : aucun etat ni aucune mesure de la trace."""
@@ -356,7 +427,6 @@ class AccueilView(BaseView):
             self.bind_shortcut('<Escape>', self._cancel_receive)
         except Exception as exc:
             self._stop_file_receiver()
-            self._paste_button.configure(state='disabled')
             self._receive_status.configure(text=f'Réception Windows indisponible : {exc}', text_color='#ff6666')
 
     def _stop_file_receiver(self):
@@ -365,6 +435,46 @@ class AccueilView(BaseView):
             receiver.close()
             self._file_receiver = None
         self._receiving = False
+
+    def _stop_inbox(self):
+        if getattr(self, '_inbox', None) is not None:
+            self._inbox.close()
+            self._inbox = None
+        if getattr(self, '_inbox_cancel', None) is not None:
+            self._inbox_cancel.set()
+            self._inbox_cancel = None
+
+    def _fetch_upload(self, upload):
+        if self._input_busy():
+            return False
+        self._receiving = True
+        self._inbox_cancel = threading.Event()
+        self._show_progress(False)
+        self._receive_status.configure(text='Téléchargement depuis le SAV… (Échap pour annuler)',
+                                       text_color=UI_COLORS['accent'])
+        self._update_intake_controls()
+        self._inbox.fetch(upload, self._inbox_cancel, self._fetch_progress, self._fetch_finished)
+        return True
+
+    def _fetch_progress(self, cancel, message):
+        if cancel is self._inbox_cancel and self._visible:
+            self._receive_status.configure(text=message + ' (Échap pour annuler)')
+
+    def _fetch_finished(self, cancel, path, error):
+        # Une récupération publiée pendant l'annulation reste rangée sur le Bureau, sans s'ouvrir.
+        if cancel is not self._inbox_cancel or not self._visible:
+            return
+        self._inbox_cancel = None
+        self._receiving = False
+        cancelled = cancel.is_set()
+        self._receive_status.configure(text='Réception annulée.' if cancelled else error or '',
+                                       text_color='#ff6666' if error else UI_COLORS['accent'])
+        self._update_intake_controls()
+        if path is not None and not cancelled:
+            if Path(path).is_dir():
+                self._load_folder(str(path))
+            else:
+                self._load(str(path))
 
     def _input_busy(self):
         receiver = getattr(self, '_file_receiver', None)
@@ -378,13 +488,17 @@ class AccueilView(BaseView):
         receiver = getattr(self, '_file_receiver', None)
         if receiver is not None:
             receiver.enabled = not busy
-            self._paste_button.configure(state='disabled' if busy else 'normal')
+        if self._inbox is not None:
+            self._inbox.set_busy(busy)
 
     def _paste_trace(self):
         if self._file_receiver is not None and not self._input_busy():
             self._file_receiver.paste()
 
     def _cancel_receive(self):
+        if self._inbox_cancel is not None:
+            self._inbox_cancel.set()
+            return 'break'
         if self._receiving and self._file_receiver is not None:
             self._file_receiver.cancel.set()
             return 'break'
@@ -623,6 +737,7 @@ class AccueilView(BaseView):
         self.master.switch_view(view)
 
     def destroy(self) -> None:
+        self._stop_inbox()
         self._stop_file_receiver()
         self._discard_preloaded_trace()
         session = getattr(self, '_load_session', None)
@@ -633,7 +748,33 @@ class AccueilView(BaseView):
             prepared.destroy()
         super().destroy()
 
+    def _show_inbox(self, visible):
+        """Le tableau occupe la hauteur restante ; sans lui, le contenu est centré."""
+        if self._inbox is None:
+            return
+        self._landing_content.pack_configure(expand=not visible)
+        if visible:
+            self._inbox.frame.pack(fill='both', expand=True, pady=(10, 8))
+        else:
+            self._inbox.frame.pack_forget()
+
+    def _fit_landing(self, height):
+        """Sur un écran bas, les slogans laissent leur place au tableau."""
+        compact = height / self._get_widget_scaling() < 640
+        if compact == self._landing_compact:
+            return
+        self._landing_compact = compact
+        if compact:
+            for label in (self._landing_tag, self._landing_subtitle, self._landing_intro):
+                label.pack_forget()
+        else:
+            self._landing_tag.pack(before=self._landing_title)
+            self._landing_subtitle.pack(pady=(0, 6), after=self._landing_title)
+            if self._signal_frame.winfo_manager():
+                self._landing_intro.pack(before=self._signal_frame)
+
     def _show_progress(self, visible: bool) -> None:
+        self._show_inbox(not visible)
         if visible:
             if self._intake_controls is not None:
                 self._intake_controls.pack_forget()
@@ -655,11 +796,13 @@ class AccueilView(BaseView):
             self._progress_estimate_lbl.pack_forget()
             self._progress_steps_frame.pack_forget()
             self._landing_actions.pack_configure(pady=0)
-            self._landing_intro.pack(before=self._landing_actions)
-            self._signal_frame.pack(fill='x', pady=(16, 22), before=self._landing_actions)
+            if not self._landing_compact:
+                self._landing_intro.pack(before=self._landing_actions)
+            self._signal_frame.pack(fill='x', pady=(8, 12), before=self._landing_actions)
             if self._intake_controls is not None:
                 self._intake_controls.pack(fill='x', pady=(12, 0))
-            self._landing_hint.pack(pady=(18, 0))
+            else:
+                self._landing_hint.pack(pady=(18, 0))
 
     def _set_progress_text(self, title: str, step: str, current_step: str | None = None) -> None:
         self._progress_lbl.configure(text=title, text_color='#b8ccdf')

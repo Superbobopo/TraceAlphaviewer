@@ -79,7 +79,7 @@ class PerformancePanelTests(unittest.TestCase):
                 self.assertEqual(len(buttons), 2)
                 self.assertEqual(home._progress_bar.cget('width'), 558)
                 for button in buttons:
-                    self.assertEqual((button.cget('width'), button.cget('height')), (270, 44))
+                    self.assertEqual((button.cget('width'), button.cget('height')), (270, 30))
                     self.assertLessEqual(button._text_label.winfo_reqwidth(), button.winfo_width())
                 self.assertFalse(home._progress_frame.winfo_manager())
                 self.assertGreaterEqual(home._landing_content.winfo_rooty(),

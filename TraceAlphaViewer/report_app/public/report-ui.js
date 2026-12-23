@@ -186,9 +186,9 @@
     const count=Number(unknown.count),total=Number(unknown.total);
     const available=Number.isFinite(count)&&count>=0&&Number.isFinite(total)&&total>0;
     const tone=!available?'is-neutral':count*100<total*8?'is-good':count*100<=total*12?'is-warning':'is-bad';
-    if(camera)return `<span class='unknown-counter camera-unknown-counter ${tone}' aria-label='UNKNOWN final après CB1 et CB2'>${available?
+    if(camera)return `<span class='unknown-counter camera-unknown-counter ${tone}'><span class='unknown-caption' title='UNKNOWN final après CB1 et CB2'>UNKNOWN</span><span class='camera-unknown-values'>${available?
       `<strong>${integer(count)} / ${integer(total)}</strong><span class='unknown-percent'>${number(100*count/total)} %</span>`:
-      '<span>Indisponible</span>'}</span>`;
+      '<span>Indisponible</span>'}</span></span>`;
     return `<div class='unknown-counter ${tone}${camera?' camera-unknown-counter':''}' role='group' aria-label='UNKNOWN final après CB1 et CB2${available?`, ${integer(count)} sur ${integer(total)}`:''}'><span class='unknown-caption'>${camera?'UNKNOWN':'Unknown'}</span><div class='counter-value'>${available?`<strong class='unknown-values'>${integer(count)}<small class='counter-denominator'>${camera?' sur ':' / '}${integer(total)}</small></strong><span class='unknown-percent'>${number(100*count/total)} %</span>`:"<span class='unknown-percent'>Indisponible</span>"}</div></div>`;
   }
   const goodBoxLabel = 'Bonnes boîtes prises par le robot';
@@ -227,7 +227,7 @@
     const control=t5Suffixes[sample.t5_reason];
     const t5=control&&!(sample.t5_reason==='t5_repeat_unknown'&&repeat)?`<small>T5 · ${esc(control[1])}</small>`:'';
     const context=qualification?`<small>${esc(qualification)}</small>`:'';
-    const content = `<time>${esc(sample.time_str||'')}</time><span><strong>${esc(id)}</strong>${reference?`<small>${esc(reference)}</small>`:''}${recovery}${repeat}${t5}${context}</span><small>${esc(sample.source_label||`L.${sample.line}`)}</small>`;
+    const content = `<time>${esc(sample.time_str||'')}</time><span><strong>${esc(id)}</strong>${reference?`<small>${esc(reference)}</small>`:''}${recovery}${repeat}${t5}${context}${baseNote(sample)}</span><small>${esc(sample.source_label||`L.${sample.line}`)}</small>`;
     const occurrence=sample.navigation_id ? `<button type='button' class='robot-occurrence' data-source-navigate='${esc(sample.navigation_id)}' disabled>${content}</button>` :
       `<div class='robot-occurrence'>${content}</div>`;
     const sources=[...(sample.turntable_steps||[]),...(sample.proofs||[])];
@@ -363,6 +363,7 @@
     other_at_drain:['Autres boîtes du vidage','Le bloc de vidage liste ces boîtes avec leur identifiant.'],
     width_under_2_removal:['Largeur inférieure à 2 mm et C9 inactif','Alpha enregistre ce motif et confirme la suppression du même IdA.'],
     removal_reason_unknown:['Motif à préciser','La suppression de la boîte est journalisée. Son motif reste à établir.'],
+    removed_too_close:['Trop proche d’une autre boîte','Alpha a marqué la boîte à détruire car l’écart avec sa voisine sur T5 était insuffisant.'],
     withdrawal_conflict:['Retrait à vérifier','La ligne de retrait et la création sur T5 portent des références différentes.'],
     cycle_end_unseen:['Fin du cycle non retrouvée','Le rapport retrouve la boîte sur T5 et sa dernière preuve disponible.'],
     passage_unlinked:['Création T5 non retrouvée','Le passage est visible en amont de T5.'],
@@ -389,12 +390,16 @@
     if(reason==='withdrawal_unseen'&&!description)return '';
     return description||alphaEstimateReasons[reason]?.[0]||'';
   }
-  function alphaOccurrencePage(group,page,detail) {
-    const rows=group.occurrences||[], start=page*alphaPageSize;
+  function occurrencePage(rows,page,renderRows) {
+    const start=page*alphaPageSize;
     const end=Math.min(start+alphaPageSize,rows.length);
     const pagination=rows.length>alphaPageSize?
       `<nav class='alpha-pagination' aria-label='Pages des occurrences'><span class='alpha-page-range' aria-live='polite'>${integer(start+1)} à ${integer(end)} sur ${integer(rows.length)}</span><div><button type='button' class='small' data-alpha-page='${page-1}' data-alpha-direction='previous' ${page===0?'disabled':''}>Précédentes</button><button type='button' class='small' data-alpha-page='${page+1}' data-alpha-direction='next' ${end===rows.length?'disabled':''}>Suivantes</button></div></nav>`:'';
-    return pagination+robotOccurrences(rows.slice(start,end),'Passages du sous-motif',sample=>alphaQualificationContext(sample,detail));
+    return pagination+renderRows(rows.slice(start,end));
+  }
+  function alphaOccurrencePage(group,page,detail) {
+    return occurrencePage(group.occurrences||[],page,rows=>
+      robotOccurrences(rows,'Passages du sous-motif',sample=>alphaQualificationContext(sample,detail)));
   }
   function alphaSubgroupsHtml(groups,reason,key,open,beforePick,scenarios='') {
     const subgroups=Object.entries(groups||{}).sort(([,a],[,b])=>b.count-a.count);
@@ -637,7 +642,7 @@
     unmatched:'Suivi Oméga indisponible',
   };
   const omegaDestinationDetails={
-    stored:['#2d806c','Dépôt en stock confirmé par Oméga.'],
+    stored:['#2d806c','Rangement confirmé par Oméga sur une étagère ou dans une goulotte.'],
     returned:['#a8682e','Dépôt en zone de retour Alpha, à la sortie 99. Une nouvelle tentative peut suivre.'],
     omega_return:['#815d96','Dépôt confirmé en zone de retour du robot Oméga.'],
     ejected:['#38739e','Délivrance confirmée vers une sortie client.'],
@@ -683,13 +688,19 @@
   function omegaOccurrence(sample,open) {
     const id=`omega-proof-${sample.line}`;
     const label=`IdA ${sample.id_alpha}${sample.time?' · '+sample.time:''}`;
-    const summary=[sample.destination,sample.remesured?'Remesure validée':'',sample.plateau?'Quart de tour':''].filter(Boolean).join(' · ');
+    const summary=[sample.after_return?'Sortie 99':sample.destination,sample.remesured?'Remesure validée':'',sample.plateau?'Quart de tour':''].filter(Boolean).join(' · ');
+    const next=sample.repass;
+    const followup=sample.after_return?[omegaAfterLabels[sample.after_return],next?.id_alpha?'IdA '+next.id_alpha:'',next?.time].filter(Boolean).join(' · '):'';
+    const nextHtml=next?.navigation_id?
+      `<button type="button" class="omega-replay trace-line" data-source-navigate="${esc(next.navigation_id)}" disabled>${esc(followup)}</button>`:
+      `<span class="report-note">${esc(followup)}</span>`;
     const alpha=sample.alpha_proof||(sample.source_line?[{
       file:sample.file,line:sample.source_line,time:sample.time,navigation_id:sample.proof_navigation_id||sample.navigation_id,
     }]:[]);
     const action=sample.next_action;
     return `<article class='omega-case'>
       <button type='button' class='omega-replay trace-line' data-source-navigate='omega-replay:${sample.line}' title='Rejouer depuis deux secondes avant la prise' disabled>${esc(label)}</button>
+      ${followup?nextHtml:''}${baseNote(sample)}
       <details name='omega-cases' class='report-reason omega-case-proof' data-open='${id}' ${open.has(id)?'open':''}>
       <summary class='report-disclosure'><strong>Voir les preuves</strong><span>${esc(summary||sample.last_step||'Prise enregistrée.')}</span></summary>
       <div class='omega-proof-columns'><section><h4>Alpha</h4>${omegaProofList(alpha,sample.time)}</section>
@@ -698,15 +709,44 @@
         ${omegaProofList(action.evidence,sample.time)}`:''}</section></div></details></article>`;
   }
   const omegaFollowupLabels={PUTE:'PUTE',PUTA:'PUTA',EMPTY:'EMPTY',movement_error:'Erreur de déplacement',
-    other:'Autre action',unattributed:'Suite non attribuable'};
-  function omegaFollowupGroups(outcomes) {
-    return Object.entries(outcomes.unknown_followups||{}).sort((a,b)=>b[1].count-a[1].count);
+    other:'Autre action',unattributed:'Suite non attribuable',end_of_trace:'Fin de trace Oméga',
+    PUTE_failed:'Échec PUTE',PUTA_failed:'Échec PUTA'};
+  const omegaBreakdownLabels={...omegaFollowupLabels,PUTE:'Étagères du robot',PUTA:'Goulottes de l’automate',
+    stock:'Autres rangements confirmés',EMPTY:'Vidage en zone de retour'};
+  const omegaReturnLabels={
+    dimensions:'Dimensions non conformes signalées',measure_failed:'Échec de remesure signalé',
+    unreadable:'Code-barres non lu',oversize:'Hors gabarit signalé',turn_error:'Défaut du plateau tournant',
+    measured_turn:'Remesure validée et quart de tour',measured:'Remesure validée seule',
+    measure_unconfirmed:'Remesure sans validation retrouvée',turned:'Quart de tour seul',
+    no_operation:'Sans remesure ni retournement observé',undetermined:'Motif non déterminé',
+    atypical:'Séquence atypique après échec de rangement',
+  };
+  const omegaAfterLabels={stored:'Rangement confirmé',returned:'Nouveau retour Alpha',omega_return:'Retour Oméga',
+    ejected:'Sortie client',read:'Relecture sans prise retrouvée',unknown:'Nouvelle prise, destination à vérifier',
+    unmatched:'Nouvelle prise sans suivi Oméga',unlinked:'Suite inconnue'};
+  function omegaReturnFamilies(groups,count,open) {
+    return `<h4 class="omega-example-heading">Scénarios avant le dépôt · ${integer(count)} ${count===1?'retour':'retours'}</h4>
+      <p class="report-note">Les opérations observées ne prouvent pas à elles seules la cause du retour. Les pourcentages portent sur les retours Alpha.</p>`+
+      groups.map(([kind,family])=>{
+        const key='omega-returned-'+kind;
+        const totals={};
+        for(const row of family.examples)totals[row.after_return]=(totals[row.after_return]||0)+1;
+        const after=Object.entries(totals).sort((a,b)=>b[1]-a[1]).map(([code,n])=>omegaAfterLabels[code]+' ('+integer(n)+')').join(' · ');
+        return `<details class="alpha-subgroup" data-open="${esc(key)}" data-alpha-parent="returned" data-alpha-detail="${esc(kind)}" ${open.has(key)?'open':''}>
+          <summary class="report-disclosure"><strong>${esc(omegaReturnLabels[kind]||kind)}</strong><b>${integer(family.count)} · ${number(100*family.count/count)} %</b></summary>
+          <div class="alpha-subgroup-content"><p>Suite immédiate — ${esc(after)}</p><div data-alpha-list></div></div></details>`;
+      }).join('');
   }
-  function omegaFollowupsHtml(groups,open) {
+  function omegaGroups(outcomes,key) {
+    const groups=key==='unknown'?outcomes.unknown_followups:outcomes.destination_breakdowns?.[key];
+    return Object.entries(groups||{}).sort((a,b)=>b[1].count-a[1].count);
+  }
+  function omegaGroupsHtml(groups,category,open) {
+    const labels=category==='unknown'?omegaFollowupLabels:omegaBreakdownLabels;
     return groups.map(([kind,family])=>{
-      const key='omega-followup-'+kind;
+      const key=`omega-${category==='unknown'?'followup':category}-${kind}`;
       return `<details class='report-reason' data-open='${esc(key)}' ${open.has(key)?'open':''}>
-        <summary class='report-disclosure'><strong>${esc(omegaFollowupLabels[kind]||kind)}</strong><b>${integer(family.count)}</b></summary>
+        <summary class='report-disclosure'><strong>${esc(labels[kind]||kind)}</strong><b>${integer(family.count)}</b></summary>
         <div class='report-reason-content'><div class='omega-example-list'>${family.examples.map(sample=>omegaOccurrence(sample,open)).join('')}</div></div></details>`;
     }).join('');
   }
@@ -728,10 +768,10 @@
         <div class='report-reason-content'>${repasses.unknown_examples.map((step,i)=>omegaTrajectoryHtml([step],`omega-return-${i}`,open)).join('')}</div></details>`:''}
     </div>`;
   }
-  function omegaPickDistributionHtml(outcomes,sections,active,open) {
+  function omegaPickDistributionHtml(outcomes,sections,active,open,refused={}) {
     const {key,count,label,description}=active;
     const examples=outcomes.examples?.[key==='legacy_deposits'?'ejected':key]||[];
-    const followups=key==='unknown'?omegaFollowupGroups(outcomes):[];
+    const groups=omegaGroups(outcomes,key);
     const repasses=outcomes.repasses;
     const repassKey='omega-repasses';
     const segments=sections.filter(section=>section.count>0).map(section=>
@@ -740,10 +780,12 @@
       <section class='pick-distribution-detail' aria-label='${esc(label)}'>
         <header><h3>${esc(label)}</h3><b>${number(100*count/outcomes.picks)} % des prises</b></header>
         <p>${esc(description)}</p>
-        ${key==='unknown'&&count&&!followups.length?"<p class='report-note'>Régénérez le rapport avec les traces Oméga pour voir les actions suivantes.</p>":''}
+        ${refused[key]?`<p class='report-note host-refused'>${esc(key==='stored'?hostStoredText(refused[key]):hostUnknownText(refused[key]))}</p>`:''}
+        ${key==='unknown'&&count&&!groups.length?"<p class='report-note'>Régénérez le rapport avec les traces Oméga pour voir les actions suivantes.</p>":''}
+        ${key==='returned'&&count?(groups.length?omegaReturnFamilies(groups,count,open):'<p class="report-note">Régénérez le rapport avec les traces Oméga pour consulter tous les retours par scénario.</p>'):''}
         ${key==='returned'&&(repasses?.chains?.length||repasses?.unknown_returns)?`<details class='report-reason' data-open='${repassKey}' ${open.has(repassKey)?'open':''}>
           <summary class='report-disclosure'><strong>Parcours après retour</strong></summary>${omegaReturnsHtml(repasses,open)}</details>`:''}
-        ${followups.length?omegaFollowupsHtml(followups,open):examples.length?`<h4 class='omega-example-heading'>${examples.length<count?`Dernières prises · ${integer(examples.length)} sur ${integer(count)}`:'Prises dans les traces'}</h4>
+        ${groups.length?(key==='returned'?'':omegaGroupsHtml(groups,key,open)):examples.length?`<h4 class='omega-example-heading'>${examples.length<count?`Dernières prises · ${integer(examples.length)} sur ${integer(count)}`:'Prises dans les traces'}</h4>
           <div class='omega-example-list'>${examples.map(sample=>omegaOccurrence(sample,open)).join('')}</div>`:count?'<p>Extraits indisponibles dans ce rapport.</p>':''}</section>`;
   }
   function omegaTrackingHtml(outcomes,open) {
@@ -752,6 +794,86 @@
       ${outcomes.covered?`<p class='report-note ${outcomes.covered<outcomes.picks?'omega-partial':''}'>${omegaCoverage(outcomes)}</p>
         <div class='pick-distribution'></div>`:`<p class='report-note'>${omegaNoMatches}</p>`}</section>`;
   }
+  const baseDay = value => value.slice(8,10)+'/'+value.slice(5,7);
+  const baseMoment = value => `${baseDay(value)} à ${value.slice(11,16)}`;
+  const baseNote = sample => sample.note?`<small class='base-note'>${esc(sample.note)}</small>`:'';
+  const baseLinesHtml = group => group.base_lines?.length?`<div class='base-lines'><h4>Base de l’Alpha</h4>${list(group.base_lines)}</div>`:'';
+  const riseText = rise => `${integer(rise.count)} contre ${number(rise.mean,Number.isInteger(rise.mean)?0:1)} par jour en moyenne`;
+  const baseState = base => base.error?`Base de l’Alpha non lue. ${base.error} Le diagnostic repose sur les traces seules.`:
+    base.covered?'Diagnostic complété par la base de l’Alpha, sur la période des traces.':
+    'La base de l’Alpha jointe ne couvre pas la période des traces. Le diagnostic repose sur les traces seules.';
+  function baseRises(base) {
+    const days=new Map();
+    for(const rise of base.rises||[]){
+      if(!days.has(rise.day))days.set(rise.day,[]);
+      days.get(rise.day).push(rise);
+    }
+    return days;
+  }
+  function baseHintHtml(base) {
+    if(!base)return '';
+    const rises=[...baseRises(base)].map(([day,items])=>`<div class='base-rise'><strong>En hausse le ${baseDay(day)}</strong>${items.map(rise=>
+      `<button type='button' class='small' data-priority='${esc(rise.group_id)}'>${esc(rise.title)}<small>${riseText(rise)}</small></button>`).join('')}</div>`).join('');
+    return `<div class='base-hint'>${rises}<p class='muted'>${esc(baseState(base))}</p></div>`;
+  }
+  const hostStoredText = count => `${integer(count)} ${count===1?'boîte refusée par le HOST a été rangée':'boîtes refusées par le HOST ont été rangées'} quand même. Leur stock est à vérifier dans le logiciel de la pharmacie.`;
+  const hostUnknownText = count => `${integer(count)} ${count===1?'boîte de ce groupe a été refusée':'boîtes de ce groupe ont été refusées'} par le HOST après la prise.`;
+  function hostRefusedHtml(refused) {
+    if(!refused)return '';
+    return `<p class='report-note host-refused'><strong>${integer(refused.count)} ${refused.count===1?'prise refusée':'prises refusées'} ensuite par le HOST.</strong> ${refused.destinations?'':'Destination et stock à vérifier.'}
+      <button type='button' class='small' data-priority='${esc(refused.group_id)}'>Voir les boîtes</button></p>`;
+  }
+  // Les boîtes perdues sur T3 ne sont pas des non-lectures : les anciens rapports ne les distinguent pas.
+  const baseReadParts = base => {
+    const split=base.lost_unread!=null, lost=base.lost_unread||0;
+    return [[base.unread,`${base.unread===1?'boîte non lue':'boîtes non lues'}${split?' par CB1 et CB2':''}`],
+      ...(lost?[[lost,`${lost===1?'perdue':'perdues'} sur T3/C5 puis non ${lost===1?'relue':'relues'} par CB2`]]:[]),
+      [base.read,base.read===1?'lue':'lues']];
+  };
+  function cameraBaseHtml(base) {
+    if(!base?.covered)return '';
+    return `<div class='camera-base'><p>Base de l’Alpha : ${baseReadParts(base).map(([count,text])=>`<strong>${integer(count)}</strong> ${text}`).join(', ')}.</p>
+      ${base.mode_text?`<p class='${base.mode_ok?'':'is-wrong'}'>${base.mode_ok?'✓':'⚠'} ${esc(base.mode_text)}</p>`:''}</div>`;
+  }
+  function cameraBaseRow(camera) {
+    if(!camera)return '';
+    return `<p class='muted'>Base : ${integer(camera.count)}${camera.last?` · dernière lecture le ${baseMoment(camera.last)}`:''}</p>${camera.mute?`<p class='camera-mute'>⚠ ${esc(camera.mute)}</p>`:''}`;
+  }
+  function baseDaysHtml(base) {
+    const days=base?.days||[];
+    if(days.length<2)return '';
+    const facets=[{label:'Boîtes lues',values:days.map(day=>day.boxes)},{label:'Boîtes non lues',values:days.map(day=>day.unread)},
+      ...(days.some(day=>day.lost)?[{label:'Boîtes perdues sur T3',values:days.map(day=>day.lost||0)}]:[]),
+      ...(days.some(day=>day.loops)?[{label:'Boîtes refusées en boucle',values:days.map(day=>day.loops||0)}]:[])];
+    const cameras=base.cameras.map((camera,index)=>({label:`Caméra ${camera.camera} / ${camera.reader}`,values:days.map(day=>day.cameras[index])}));
+    const cameraMax=Math.max(1,...cameras.flatMap(facet=>facet.values));
+    const facetHtml=({label,values},max,small)=>{
+      const peak=values.indexOf(Math.max(...values));
+      return `<figure class='base-facet${small?' is-small':''}'><figcaption><strong>${esc(label)}</strong><span>${values[peak]?`max ${integer(values[peak])} le ${baseDay(days[peak].day)}`:'aucune'}</span></figcaption>
+        <div class='base-bars' role='img' aria-label='${esc(`${label} par jour, du ${baseDay(days[0].day)} au ${baseDay(days.at(-1).day)}, maximum ${values[peak]} le ${baseDay(days[peak].day)}`)}'>${values.map((value,index)=>
+          `<span data-base-day='${index}' class='${days[index].traced?'is-traced':''}'><i style='height:${value?Math.max(2,100*value/max):0}%'></i></span>`).join('')}</div>
+        <div class='base-axis' aria-hidden='true'><span>${baseDay(days[0].day)}</span><span>${baseDay(days.at(-1).day)}</span></div></figure>`;
+    };
+    const legend=days.every(day=>day.traced)?'':"<p class='base-legend'><i class='is-traced'></i>Jours des traces analysées<i></i>Autres jours, pour comparer</p>";
+    return `<section class='section base-days' aria-labelledby='base-days-title'><h2 id='base-days-title'>Lectures jour par jour</h2>
+      <p class='muted'>Base de l’Alpha, ${integer(days.length)} jours avec lecture. Les caméras partagent la même échelle.</p>${legend}
+      <p class='base-readout' aria-live='polite'>Survoler un jour pour lire ses chiffres.</p>
+      <div class='base-facets'>${facets.map(facet=>facetHtml(facet,Math.max(1,...facet.values),false)).join('')}</div>
+      <div class='base-facets is-cameras'>${cameras.map(facet=>facetHtml(facet,cameraMax,true)).join('')}</div></section>`;
+  }
+  function connectBaseDays(section,base) {
+    if(!section)return;
+    const readout=section.querySelector('.base-readout');
+    section.addEventListener('pointerover',event=>{
+      const index=event.target.closest('[data-base-day]')?.dataset.baseDay;
+      if(index==null)return;
+      const day=base.days[index];
+      section.querySelectorAll('.is-day').forEach(node=>node.classList.remove('is-day'));
+      section.querySelectorAll(`[data-base-day='${index}']`).forEach(node=>node.classList.add('is-day'));
+      readout.innerHTML=`<strong>${baseDay(day.day)}</strong> · ${integer(day.boxes)} lues · ${integer(day.unread)} non lues${day.lost?` · ${integer(day.lost)} perdues sur T3`:''}${day.loops?` · ${integer(day.loops)} refusées en boucle`:''} · ${base.cameras.map((camera,i)=>`caméra ${esc(camera.camera)} : ${integer(day.cameras[i])}`).join(' · ')}`;
+    });
+  }
+  const basePdfText = group => (group.base_lines||[]).map(line=>'\nBase : '+line.replaceAll('…','...')).join('');
   function proofHtml(context,connected) {
     if(!context?.length)return 'Contexte indisponible.';
     return context.map(row=>`${row.navigation_id?`<button class='trace-line' data-source-navigate='${esc(row.navigation_id)}' ${connected?'':'disabled'} aria-label='Voir ${esc(row.source_label||`L.${row.line}`)} dans AlphaViewer'>${esc(row.source_label||`L.${row.line}`)}</button>`:esc(row.source_label||`L.${row.line}`)}  ${esc(row.text)}`).join('\n');
@@ -768,7 +890,7 @@
     const line=measured?sample.display_line:sample.line;
     const available=measured?complete:Boolean(line);
     const measures=measured?`<div class='table-wrap'><table class='box-measurements'><thead><tr><th>Dimension</th><th>BdD</th><th>Mesure Alpha</th>${orientation?'':'<th>Écart</th>'}</tr></thead><tbody>${[['Longueur',2,'length'],['Largeur',0,'width'],['Hauteur',1,'height']].map(([label,i,name])=>`<tr class='${name===axis?'selected-axis':''}'><td>${label}</td><td>${sample.expected[i]} mm</td><td>${sample.measured[i]} mm</td>${orientation?'':`<td class='${Math.abs(sample.deltas[i])>(sample.tolerances_mm?.[name]??tolerances?.[name]??3)?'measure-bad':'measure-good'}'>${signed(sample.deltas[i])} mm</td>`}</tr>`).join('')}</tbody></table></div>${orientation?orientationMatchesHtml(sample):`<p class='muted'>Écart positif : mesure au-dessus de la BdD. Écart négatif : mesure en dessous.</p>`}`:`<p>${esc(sample.detail)}</p>`;
-    return `<article class='sample'><div class='sample-head'><div><strong>${esc(sample.display_time_str||sample.time_str)}</strong><p class='muted'>${esc([sample.box,sample.barcode,sample.source_label].filter(Boolean).join(' · '))}</p></div><button class='small' data-navigate='${esc(sample.id)}' ${axis?`data-navigate-axis='${axis}'`:''} ${available?'':'data-missing-source'} ${connected&&available?'':'disabled'}>${measured?'Voir la boîte mesurée dans AlphaViewer':'Voir dans AlphaViewer'}</button></div>${measured?`<p class='sample-state'>${complete?'État après les trois mesures : longueur, largeur et hauteur.':'État complet indisponible : régénérer le rapport depuis la trace.'}${sample.final===false?' Mesure antérieure, hors effectif final.':''}${sample.invalid?' Mesure invalide, exclue du bilan.':''}</p>`:''}${!orientation&&sample.rejected_dimensions?`<p>Produit identifié puis rejeté pour dimensions : ${esc(sample.current_reference)}</p>`:''}${measures}<details class='sample-technical' data-open='proof-${esc(sample.id)}'><summary>Sources et contexte technique</summary>${line?`<p class='muted'>État affiché : ${esc(sample.display_source_label||sample.source_label||`L.${line}`)}.</p>`:''}${sample.t4t?`<p>T4T (complément) : ${sample.t4t} mm ; diffT4 ${signed(sample.diff_t4)} mm.</p>`:''}${sample.sources?`<p>Sources : ${measured?`T4C ${esc(sample.source_labels?.length||`L.${sample.sources.length}`)} · C9 ${esc(sample.source_labels?.width||`L.${sample.sources.width}`)} · hauteur ${esc(sample.source_labels?.height||`L.${sample.sources.height}`)} · BdD ${esc(sample.source_labels?.bdd||`L.${sample.sources.bdd}`)} · identification ${esc(sample.source_labels?.identity||`L.${sample.sources.identity}`)}`:Object.entries(sample.sources).map(([label,line])=>`${esc(label)} ${esc(sample.source_labels?.[label]||`L.${line}`)}`).join(' · ')}.</p>`:''}<pre>${proofHtml(sample.context,connected)}</pre></details></article>`;
+    return `<article class='sample'><div class='sample-head'><div><strong>${esc(sample.display_time_str||sample.time_str)}</strong><p class='muted'>${esc([sample.box,sample.barcode,sample.source_label].filter(Boolean).join(' · '))}</p>${baseNote(sample)}</div><button class='small' data-navigate='${esc(sample.id)}' ${axis?`data-navigate-axis='${axis}'`:''} ${available?'':'data-missing-source'} ${connected&&available?'':'disabled'}>${measured?'Voir la boîte mesurée dans AlphaViewer':'Voir dans AlphaViewer'}</button></div>${measured?`<p class='sample-state'>${complete?'État après les trois mesures : longueur, largeur et hauteur.':'État complet indisponible : régénérer le rapport depuis la trace.'}${sample.final===false?' Mesure antérieure, hors effectif final.':''}${sample.invalid?' Mesure invalide, exclue du bilan.':''}</p>`:''}${!orientation&&sample.rejected_dimensions?`<p>Produit identifié puis rejeté pour dimensions : ${esc(sample.current_reference)}</p>`:''}${measures}<details class='sample-technical' data-open='proof-${esc(sample.id)}'><summary>Sources et contexte technique</summary>${line?`<p class='muted'>État affiché : ${esc(sample.display_source_label||sample.source_label||`L.${line}`)}.</p>`:''}${sample.t4t?`<p>T4T (complément) : ${sample.t4t} mm ; diffT4 ${signed(sample.diff_t4)} mm.</p>`:''}${sample.sources?`<p>Sources : ${measured?`T4C ${esc(sample.source_labels?.length||`L.${sample.sources.length}`)} · C9 ${esc(sample.source_labels?.width||`L.${sample.sources.width}`)} · hauteur ${esc(sample.source_labels?.height||`L.${sample.sources.height}`)} · BdD ${esc(sample.source_labels?.bdd||`L.${sample.sources.bdd}`)} · identification ${esc(sample.source_labels?.identity||`L.${sample.sources.identity}`)}`:Object.entries(sample.sources).map(([label,line])=>`${esc(label)} ${esc(sample.source_labels?.[label]||`L.${line}`)}`).join(' · ')}.</p>`:''}<pre>${proofHtml(sample.context,connected)}</pre></details></article>`;
   }
   function sourcePeriodText(source) {
     return source?.dates_available===false?'Dates indisponibles — rechargez la trace':`${source?.start||''} → ${source?.end||''}`;
@@ -931,7 +1053,7 @@
       surface.dataset.tone=active.key;
       if(outcomes)surface.style.setProperty('--bar',active.color);
       surface.innerHTML=`<div class='pick-distribution-sections' role='group' aria-label='${outcomes?'Destinations des prises':'Issues des passages'}'>${choices}</div>
-        ${outcomes?omegaPickDistributionHtml(outcomes,pickSections,active,state.open):
+        ${outcomes?omegaPickDistributionHtml(outcomes,pickSections,active,state.open,data.host_refused?.destinations):
           alphaPickDistributionHtml(active,pickReasons[active.key],state.open,cameraScenariosHtml(cameraScenarios,state.open))}`;
       surface.querySelectorAll('details[data-alpha-detail][open]').forEach(detail=>showAlphaPage(detail,state.pages[detail.dataset.open]||0));
       surface.querySelectorAll('[data-source-navigate]').forEach(button=>button.disabled=!state.connected||button.hasAttribute('data-missing-source'));
@@ -958,7 +1080,7 @@
         node.open ? state.open.add(node.dataset.open) : state.open.delete(node.dataset.open));
       const counts = data.counts || {};
       const source = data.source || {};
-root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}'><header class='hero'><div class='hero-top'><div class='hero-brand'><button type='button' class='brand-mark' data-copy-report title='Copier le rapport web comme fichier' aria-label='Copier le rapport web comme fichier'><svg viewBox='0 0 24 24' width='22' height='22' fill='none' stroke='currentColor' stroke-width='1.6'><path d='M4 18V6m4 12v-4m4 4V9m4 9V5m4 13v-7M3 21h18'/></svg></button><span class='eyebrow'>TraceAlphaViewer</span></div><p class='status' role='status' hidden></p></div><div class='hero-title'><h1>Rapport d’analyse Alpha</h1>${identityHtml(source.identity)}</div><div class='hero-footer'><div class='hero-meta'><div class='meta-item hero-file'><span>Trace analysée</span><strong class='source-name'>${esc(source.name||'Trace analysée')}</strong></div><div class='meta-item hero-period'><span>Période observée</span><strong>${esc(sourcePeriodText(source))}</strong></div><div class='meta-item hero-duration'><span>Durée</span><strong>${esc(source.duration)}</strong></div></div><button class='primary' data-pdf><svg aria-hidden='true' viewBox='0 0 24 24' width='20' height='20' fill='none' stroke='currentColor' stroke-width='1.7'><path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/><path d='M14 2v6h6M12 11v7m-3-3 3 3 3-3'/></svg>Exporter PDF</button></div></header><div class='report-layout ${data.camera?.available?'has-camera':''}'><div class='report-content'><section class='section priorities'><div class='priority-heading'><div class='section-heading'><span class='eyebrow'>Synthèse terrain</span><h2>À vérifier en premier</h2><div class='priority-totals'><span><b>${counts.error||0}</b> problèmes critiques</span><span><b>${counts.warning||0}</b> alertes</span><span><b>${integer(counts.analyzed_boxes)}</b> boîtes observées</span></div></div>${unknownCounter(data.unknown)}</div><p class='priority-intro'>${esc(data.verdict?.text)}</p><div class='priority-grid'>${(data.priority||[]).slice(0,3).map((group,i)=>`<button data-priority='${esc(group.id)}'><span class='priority-number'>${i+1}</span><span class='badge ${severity(group)}'>${esc(severityLabel(group))}</span><strong>${esc(group.title)}</strong><span>${group.priority_lines?group.priority_lines.map(esc).join('<br>'):esc(group.field_explanation||group.impact)}</span><span class='priority-action'><b>Premier contrôle</b><br>${esc(action(group))}</span></button>`).join('')||'<p>Aucun problème prioritaire détecté.</p>'}</div></section><details class='section' data-open='measurements' ${state.open.has('measurements')?'open':''}><summary>Bilan des mesures de la trace <span class='muted'>Longueur · Largeur · Hauteur</span></summary>${measurementHtml(data.measurements,data,state)}</details>${orientationHtml(data,state)}<section class='diagnostic-list'><h2>Tous les diagnostics</h2>${diagnosticsHtml(groups,state)}</section></div>${data.camera?.available?`<aside class='camera-sidebar' aria-label='Lecture des caméras'>${cameraHtml(data.camera,state.open.has('camera'),groups)}</aside>`:''}</div><p class='footer'>Les constats proviennent de la trace. Les causes et pistes de réglage restent à confirmer sur la machine. Généré le ${esc(data.generated_at)}.</p></main>`;
+root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}'><header class='hero'><div class='hero-top'><div class='hero-brand'><button type='button' class='brand-mark' data-copy-report title='Copier le rapport web comme fichier' aria-label='Copier le rapport web comme fichier'><svg viewBox='0 0 24 24' width='22' height='22' fill='none' stroke='currentColor' stroke-width='1.6'><path d='M4 18V6m4 12v-4m4 4V9m4 9V5m4 13v-7M3 21h18'/></svg></button><span class='eyebrow'>TraceAlphaViewer</span></div><p class='status' role='status' hidden></p></div><div class='hero-title'><h1>Rapport d’analyse Alpha</h1>${identityHtml(source.identity)}</div><div class='hero-footer'><div class='hero-meta'><div class='meta-item hero-file'><span>Trace analysée</span><strong class='source-name'>${esc(source.name||'Trace analysée')}</strong></div><div class='meta-item hero-period'><span>Période observée</span><strong>${esc(sourcePeriodText(source))}</strong></div><div class='meta-item hero-duration'><span>Durée</span><strong>${esc(source.duration)}</strong></div></div><button class='primary' data-pdf><svg aria-hidden='true' viewBox='0 0 24 24' width='20' height='20' fill='none' stroke='currentColor' stroke-width='1.7'><path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/><path d='M14 2v6h6M12 11v7m-3-3 3 3 3-3'/></svg>Exporter PDF</button></div></header><div class='report-layout ${data.camera?.available?'has-camera':''}'><div class='report-content'><section class='section priorities'><div class='priority-heading'><div class='section-heading'><span class='eyebrow'>Synthèse terrain</span><h2>À vérifier en premier</h2><div class='priority-totals'><span><b>${counts.error||0}</b> problèmes critiques</span><span><b>${counts.warning||0}</b> alertes</span><span><b>${integer(counts.analyzed_boxes)}</b> boîtes observées</span></div></div>${unknownCounter(data.unknown)}</div><p class='priority-intro'>${esc(data.verdict?.text)}</p><div class='priority-grid'>${(data.priority||[]).slice(0,3).map((group,i)=>`<button data-priority='${esc(group.id)}'><span class='priority-number'>${i+1}</span><span class='badge ${severity(group)}'>${esc(severityLabel(group))}</span><strong>${esc(group.title)}</strong><span>${group.priority_lines?group.priority_lines.map(esc).join('<br>'):esc(group.field_explanation||group.impact)}</span><span class='priority-action'><b>Premier contrôle</b><br>${esc(action(group))}</span></button>`).join('')||'<p>Aucun problème prioritaire détecté.</p>'}</div></section><details class='section' data-open='measurements' ${state.open.has('measurements')?'open':''}><summary>Bilan des mesures de la trace <span class='muted'>Longueur · Largeur · Hauteur</span></summary>${measurementHtml(data.measurements,data,state)}</details>${orientationHtml(data,state)}<section class='diagnostic-list'><h2>Tous les diagnostics</h2>${diagnosticsHtml(groups,state)}</section>${baseDaysHtml(data.alpha_database)}</div>${data.camera?.available?`<aside class='camera-sidebar' aria-label='Lecture des caméras'>${cameraHtml(data.camera,state.open.has('camera'),groups,data.alpha_database)}</aside>`:''}</div><p class='footer'>Les constats proviennent de la trace. Les causes et pistes de réglage restent à confirmer sur la machine. Généré le ${esc(data.generated_at)}.</p></main>`;
       root.querySelectorAll('details[data-open]').forEach(node=>node.open=state.open.has(node.dataset.open));
       const currentIndex=root.querySelector('.diagnostic-index');
       if(currentIndex)currentIndex.scrollTop=state.diagnosticIndexScroll||0;
@@ -970,12 +1092,7 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
       if(cameraHeader&&unknown){
         unknown.remove();
         unknown=null;
-        const badges=document.createElement('span');
-        badges.className='camera-header-badges';
-        const warning=cameraHeader.querySelector('.camera-mode-alert');
-        if(warning)badges.append(warning);
-        badges.insertAdjacentHTML('beforeend',unknownCounter(data.unknown,true));
-        cameraHeader.append(badges);
+        cameraHeader.insertAdjacentHTML('beforeend',unknownCounter(data.unknown,true));
       }
         const qualified=data.alpha_qualified_picks;
         const compact=Boolean(outcomes||qualified||data.alpha_storage_estimate);
@@ -1032,6 +1149,9 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
         const detail=grid.querySelector('.health-detail');if(detail)grid.insertAdjacentElement('afterend',detail);
       }
       root.querySelectorAll('details[data-alpha-detail][open]').forEach(detail=>showAlphaPage(detail,state.pages[detail.dataset.open]||0));
+      root.querySelector('.priority-intro').insertAdjacentHTML('afterend',baseHintHtml(data.alpha_database));
+      root.querySelector('#bilan-prises-robot .robot-picks-heading')?.insertAdjacentHTML('afterend',hostRefusedHtml(data.host_refused));
+      connectBaseDays(root.querySelector('.base-days'),data.alpha_database);
       renderRobotAlert();
       refreshStatus();
     }
@@ -1076,12 +1196,18 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
     function showAlphaPage(detail,page) {
       const list=detail.querySelector(':scope > .alpha-subgroup-content > [data-alpha-list]');
       if(!list)return;
-      const metric=detail.dataset.alphaParent==='camera_scenarios'?
-        {details:{camera_scenarios:cameraScenarios}}:
-        detail.closest('.before-pick')?data.before_robot_pick:
-        alphaBreakdown?.withdrawn||data.alpha_qualified_picks||data.alpha_storage_estimate;
-      const group=metric.details[detail.dataset.alphaParent][detail.dataset.alphaDetail];
-      list.innerHTML=alphaOccurrencePage(group,page,detail.dataset.alphaDetail);
+      if(detail.dataset.alphaParent==='returned'){
+        const family=outcomes.destination_breakdowns.returned[detail.dataset.alphaDetail];
+        list.innerHTML=occurrencePage(family.examples,page,rows=>
+          `<div class="omega-example-list">${rows.map(sample=>omegaOccurrence(sample,state.open)).join('')}</div>`);
+      }else{
+        const metric=detail.dataset.alphaParent==='camera_scenarios'?
+          {details:{camera_scenarios:cameraScenarios}}:
+          detail.closest('.before-pick')?data.before_robot_pick:
+          alphaBreakdown?.withdrawn||data.alpha_qualified_picks||data.alpha_storage_estimate;
+        const group=metric.details[detail.dataset.alphaParent][detail.dataset.alphaDetail];
+        list.innerHTML=alphaOccurrencePage(group,page,detail.dataset.alphaDetail);
+      }
       list.querySelectorAll('[data-source-navigate]').forEach(button=>button.disabled=!state.connected);
     }
     function openAlphaDetail(event) {
@@ -1247,6 +1373,12 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
     const count=rows=>rows.reduce((sum,row)=>sum+row.count,0);
     return `<section class='section orientations' id='orientations'><h2>Boîtes dans le mauvais sens</h2><p><strong>Orientation probable d’après les dimensions</strong> · ${count(probable)} boîtes, ${probable.length} produits distincts.</p><p class='muted'>Le sens physique reste à vérifier. Cliquer sur une référence rejoint sa première boîte concernée après les trois mesures.</p><div class='orientation-preview'>${orientationRowsHtml(data,state,'probable',true)}</div><details class='orientation-all' data-open='orientation-all'><summary>Voir le détail et toutes les références (${probable.length})</summary><p class='muted'>Une permutation des dimensions BdD explique mieux les trois mesures. Toutes les références sont conservées, même les cas rares ; ces boîtes restent exclues des défauts de mesure. Chaque proportion porte sur les cycles exploitables du produit avant exclusion des orientations.</p><div data-orientation-list='probable'>${orientationRowsHtml(data,state,'probable')}</div></details><details class='orientation-uncertain' data-open='orientation-uncertain'><summary>Orientations indécidables · ${count(uncertain)} boîtes, ${uncertain.length} produits distincts</summary><p>Le sens normal et une autre orientation obtiennent le même score. Ces cas sont exclus du bilan de mesure, sans être classés comme des boîtes dans le mauvais sens.</p><div data-orientation-list='uncertain'>${orientationRowsHtml(data,state,'uncertain')}</div></details></section>`;
   }
+  function refusedDimensionsHtml(data) {
+    const group=(data.groups||[]).find(group=>group.code==='DIMENSIONS_REFUSED'),metrics=group?.metrics,count=metrics?.kinds?.on_edge;
+    if(!count)return '';
+    return `<p class='report-note host-refused'><strong>${integer(count)} des ${integer(metrics.refusal_count)} refus de l’Alpha pour dimensions incohérentes</strong> ${count===1?'vient':'viennent'} de boîtes probablement sur la tranche.
+      <button type='button' class='small' data-priority='${esc(group.id)}'>Voir les refus</button></p>`;
+  }
   function categorizedOrientationHtml(data,state) {
     const categories=data.orientation_categories,refs=data.orientation_references;
     const rows=categories.flatMap(category=>refs[category.id]||[]).sort((a,b)=>b.count-a.count||b.percent-a.percent||a.orientation_category.localeCompare(b.orientation_category)||a.barcode.localeCompare(b.barcode));
@@ -1256,7 +1388,7 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
       return `<details class='orientation-category' data-orientation-category='${esc(category.id)}' data-open='orientation-category-${esc(category.id)}'><summary><strong>${esc(category.label)}</strong><span>${count(items)} boîtes · ${items.length} références</span></summary><p>${esc(category.hypothesis)}</p><div class='orientation-checks'><h4>Contrôles conseillés</h4>${list(category.checks)}</div><div data-orientation-list='${esc(category.id)}'>${orientationRowsHtml(data,state,category.id)}</div></details>`;
     }).join('');
     const uncertain=refs.uncertain||[];
-    return `<section class='section orientations' id='orientations'><h2>Boîtes dans le mauvais sens</h2><p><strong>Orientation probable d’après les dimensions</strong> · ${count(rows)} boîtes, ${new Set(rows.map(row=>row.barcode)).size} produits distincts.</p><p class='muted'>Chaque boîte appartient à une seule catégorie. Le sens physique et le moment d’un éventuel retournement restent à confirmer.</p><div class='orientation-preview'>${orientationRowsHtml(data,state,'probable',true,rows)}</div>${blocks}<details class='orientation-uncertain' data-orientation-category='uncertain' data-open='orientation-uncertain'><summary>Orientations indécidables · ${count(uncertain)} boîtes, ${uncertain.length} produits distincts</summary><p>Le sens normal et une autre orientation obtiennent le même score. Ces cas restent séparés des orientations probables.</p><div data-orientation-list='uncertain'>${orientationRowsHtml(data,state,'uncertain')}</div></details><p class='muted'>Les proportions portent sur les cycles exploitables de chaque produit avant exclusion des orientations. Toutes les références sont conservées ; ces boîtes restent exclues des défauts de mesure.</p></section>`;
+    return `<section class='section orientations' id='orientations'><h2>Boîtes dans le mauvais sens</h2><p><strong>Orientation probable d’après les dimensions</strong> · ${count(rows)} boîtes, ${new Set(rows.map(row=>row.barcode)).size} produits distincts.</p><p class='muted'>Chaque boîte appartient à une seule catégorie. Le sens physique et le moment d’un éventuel retournement restent à confirmer.</p>${refusedDimensionsHtml(data)}<div class='orientation-preview'>${orientationRowsHtml(data,state,'probable',true,rows)}</div>${blocks}<details class='orientation-uncertain' data-orientation-category='uncertain' data-open='orientation-uncertain'><summary>Orientations indécidables · ${count(uncertain)} boîtes, ${uncertain.length} produits distincts</summary><p>Le sens normal et une autre orientation obtiennent le même score. Ces cas restent séparés des orientations probables.</p><div data-orientation-list='uncertain'>${orientationRowsHtml(data,state,'uncertain')}</div></details><p class='muted'>Les proportions portent sur les cycles exploitables de chaque produit avant exclusion des orientations. Toutes les références sont conservées ; ces boîtes restent exclues des défauts de mesure.</p></section>`;
   }
   function decodingLabel(camera, reader) {
     const counts=camera?.decoding_distribution;
@@ -1264,10 +1396,10 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
     if(!counts.total)return 'Aucune boîte décodée';
     return `${integer(counts[reader])} / ${integer(counts.total)} · ${number(100*counts[reader]/counts.total)} %`;
   }
-  function cameraHtml(camera, open=false, groups=[]) {
+  function cameraHtml(camera, open=false, groups=[], base=null) {
     if(!camera?.available)return '';
     const max=Math.max(1,...(camera.chart||[]).map(row=>row.success_count));
-    return `<details class='section camera-panel' data-open='camera' ${open?'open':''}><summary>Lecture des caméras${groups.some(group=>group.code==='CAMERA_CODE_MODE')?` <span class='camera-mode-alert' title='À paramétrer — mode 123 observé : DataMatrix et codes-barres autorisés' aria-label='Paramétrage caméra à vérifier : mode 123 observé'>⚠</span>`:''}</summary><p class='muted camera-note'>${esc(camera.note)}</p>${(camera.chart||[]).map(row=>`<div class='camera-row'><div class='camera-row-heading'><span>${esc(row.label)}</span><strong>${integer(row.success_count)}</strong></div><div class='bar'><i class='${row.status==='zero'?'zero':''}' style='width:${100*row.success_count/max}%'></i></div><p class='muted'>${esc(row.status_label)}</p></div>`).join('')}<div class='camera-readers'>${['CB1','CB2'].map(reader=>`<section><strong>${reader}</strong><p>${esc(decodingLabel(camera,reader))}</p></section>`).join('')}</div></details>`;
+    return `<details class='section camera-panel' data-open='camera' ${open?'open':''}><summary>Lecture des caméras${groups.some(group=>group.code==='CAMERA_CODE_MODE')?` <span class='camera-mode-alert' title='À paramétrer — mode 123 observé : DataMatrix et codes-barres autorisés' aria-label='Paramétrage caméra à vérifier : mode 123 observé'>⚠</span>`:base?.covered&&!base.mode_ok?` <span class='camera-mode-alert' title='À paramétrer — ${esc(base.mode_text)}' aria-label='Paramétrage caméra à vérifier'>⚠</span>`:''}</summary><p class='muted camera-note'>${esc(camera.note)}</p>${cameraBaseHtml(base)}${(camera.chart||[]).map(row=>`<div class='camera-row'><div class='camera-row-heading'><span>${esc(row.label)}</span><strong>${integer(row.success_count)}</strong></div><div class='bar'><i class='${row.status==='zero'?'zero':''}' style='width:${100*row.success_count/max}%'></i></div>${row.base?.mute?'':`<p class='muted'>${esc(row.status_label)}</p>`}${cameraBaseRow(row.base)}</div>`).join('')}<div class='camera-readers'>${['CB1','CB2'].map(reader=>`<section><strong>${reader}</strong><p>${esc(decodingLabel(camera,reader))}</p></section>`).join('')}</div></details>`;
   }
   function diagnosticSummary(group) {
     const headline=diagnosticHeadline(group);
@@ -1294,7 +1426,7 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
       <div class='group-body'>${diagnosticContext(group,'Robot/vidage')}
         <p class='robot-box-counts'>${esc(group.box_summary||'Données indisponibles — régénérer le rapport')}</p>
         <p class='muted'>${esc(group.trace_period||'Dates indisponibles ; rechargez la trace.')}</p>
-        <p>${esc(group.compact_box_summary||'')}</p><p class='muted'>${esc(group.ratio_explanation||'')}</p>
+        <p>${esc(group.compact_box_summary||'')}</p><p class='muted'>${esc(group.ratio_explanation||'')}</p>${baseLinesHtml(group)}
         ${metrics.requests_start?`<p>Demandes observées du ${esc(metrics.requests_start)} au ${esc(metrics.requests_end)}.</p>`:''}
         <p class='muted'>${integer(group.displayed_example_count ?? group.examples.length)} exemples présentés sur ${integer(group.evidence_total ?? group.examples.length)} preuves, sur toute la période.</p>
         <h3>Répartition par jour</h3><div class='robot-days'>${daily}</div><p>${esc(group.symptom)}</p>
@@ -1316,7 +1448,7 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
           ${explanation?`<p class='plain-explanation'>${esc(explanation)}</p>`:''}${group.symptom&&group.symptom!==explanation?`<p>${esc(group.symptom)}</p>`:''}
           ${metric?`<p>${esc(metric)}</p>`:''}
           <p><strong>Premier contrôle</strong><br>${esc(action(group))}</p><p class='muted'>${esc(group.evidence)}</p>
-          ${list(group.business_lines)}<p class='muted'>${group.incident_count} diagnostics · Confiance · ${esc(group.confidence)}</p>
+          ${list(group.business_lines)}${baseLinesHtml(group)}<p class='muted'>${group.incident_count} diagnostics · Confiance · ${esc(group.confidence)}</p>
           ${measured?'<p class="muted">Les compteurs, plages et pistes de mesure figurent dans le bilan en haut du rapport.</p>':''}
           ${groupRecurrenceHtml(group)}</section>
         <div class='columns'><section><h3>Causes possibles</h3>${list(group.probable_causes)}</section><section><h3>Contrôles conseillés</h3>${list(group.checks)}</section></div>
@@ -1335,7 +1467,7 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
       <div class='group-body'>${diagnosticContext(group)}
         <p class='muted'>Observations du ${esc(group.start_time_str)} au ${esc(group.end_time_str)}</p>
         <p>${esc(group.metric)}</p>
-        <p>${esc(group.symptom)}</p>${group.code==='MOTOR_COMM'?`<p class='muted'>${esc(group.field_explanation)}</p>`:''}
+        <p>${esc(group.symptom)}</p>${baseLinesHtml(group)}${group.code==='MOTOR_COMM'?`<p class='muted'>${esc(group.field_explanation)}</p>`:''}
         <p><strong>Premier contrôle</strong><br>${esc(action(group))}</p>${group.code==='diffT4'?`<p class='muted'>${esc(group.checks?.[1])}</p>`:''}
         <details><summary>Causes et contrôles complémentaires</summary>${list(group.probable_causes)}${list((group.checks||[]).slice(1))}</details>
         <section class='evidence'><h3>${group.code==='diffT4'?'Observations par fichier':'Épisodes avec défaut de communication'}</h3>
@@ -1410,6 +1542,10 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
     const priorities=(data.priority||[]).slice(0,3);
     for(const group of priorities)card(group);
     if(!priorities.length)add('Aucun problème prioritaire détecté.','note');
+    if(data.alpha_database){
+      for(const [day,rises] of baseRises(data.alpha_database))add(`En hausse le ${baseDay(day)} · ${rises.map(rise=>`${rise.title}, ${riseText(rise)}`).join(' ; ')}.`,'note');
+      add(baseState(data.alpha_database),'note');
+    }
 
     page('Mesures et présentation','Comparaison avec le produit identifié en base, sans les orientations indécidables');
     add(globalMeasurementText(data.measurements||{}),'note');
@@ -1467,12 +1603,17 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
     if(outcomes?.covered){
       add('Prise par Oméga','section');
       table(['Destination','Prises'],omegaDestinations(outcomes).map(([key,count])=>[omegaLabels[key],integer(count)]),[395,120]);
+      for(const key of ['stored','omega_return']){
+        const breakdown=omegaGroups(outcomes,key);
+        if(breakdown.length)table([omegaLabels[key],'Prises'],breakdown.map(([kind,family])=>
+          [omegaBreakdownLabels[kind]||kind,integer(family.count)]),[395,120]);
+      }
       if(outcomes.repasses){
         const {stored_chains,unknown_returns}=outcomes.repasses;
         add(`Parcours rangés après retour · ${integer(stored_chains)}. Dépôts dont la suite reste inconnue · ${integer(unknown_returns)}.`,'note');
       }
       if(outcomes.counts.unknown)add(`Destination à vérifier · ${integer(outcomes.counts.unknown)}.`,'note');
-      const followups=omegaFollowupGroups(outcomes);
+      const followups=omegaGroups(outcomes,'unknown');
       if(followups.length)table(['Action suivante','Prises'],followups.map(([kind,family])=>
         [omegaFollowupLabels[kind]||kind,integer(family.count)]),[395,120]);
       if(outcomes.counts.unmatched)add(`Suivi Oméga indisponible · ${integer(outcomes.counts.unmatched)}.`,'note');
@@ -1538,22 +1679,23 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
     }
     if(data.camera?.available){
       add('Lecture des caméras'+(groups.some(group=>group.code==='CAMERA_CODE_MODE')?' — À paramétrer':''),'section');
-      table(['Caméra / lecteur','Lectures contributives'],(data.camera.chart||[]).map(row=>[row.label,integer(row.success_count)]),[365,150]);
+      table(['Caméra / lecteur','Lectures contributives'],(data.camera.chart||[]).map(row=>[row.label+(row.base?.mute?'\n'+row.base.mute:''),integer(row.success_count)+(row.base?' · base '+integer(row.base.count):'')]),[365,150]);
       table(['Groupement','Boîtes décodées / total décodé · part'],['CB1','CB2'].map(reader=>[reader,decodingLabel(data.camera,reader)]),[115,400]);
+      if(data.alpha_database?.covered)add(`Base de l’Alpha · ${baseReadParts(data.alpha_database).map(([count,text])=>`${integer(count)} ${text}`).join(', ')}. ${data.alpha_database.mode_text||''}`,'note');
       add('Une boîte peut contribuer à plusieurs caméras : ne pas additionner ces lectures comme des boîtes distinctes.','note');
     }
     const operational=['UNKNOWN','CAM-NO-READ','DP_MISSING','CAMERA_CODE_MODE','DemVidageComplet','MOTOR_COMM','TURNTABLE_COMMAND','REFERENCE_ABSENT','REFERENCE_NON_ALPHATISABLE'];
     const operations=groups.filter(group=>operational.includes(group.code));
     if(operations.length)table(['Niveau','Constat','Premier contrôle'],operations.map(group=>{
       const shown=handled.has(group.id);handled.add(group.id);
-      return [severityLabel(group),group.title+(shown?'':'\n'+metric(group)),shown?'Voir la priorité en première page.':action(group)];
+      return [severityLabel(group),group.title+(shown?'':'\n'+metric(group))+basePdfText(group),shown?'Voir la priorité en première page.':action(group)];
     }),[65,270,180]);
     add('Prises robot confirmées : hors vidages. Part évacuée = évacuées / (prises confirmées + évacuées).','note');
 
     const others=groups.filter(group=>!handled.has(group.id)&&severity(group)!=='info');
     if(others.length){
       page('Autres problèmes et actions','Un constat par type de problème ; preuves et sources dans le rapport web');
-      table(['Niveau','Constat et effectif','Premier contrôle'],others.map(group=>[severityLabel(group),group.title+'\n'+metric(group)+'\n'+(group.symptom||group.impact||''),action(group)]),[65,270,180]);
+      table(['Niveau','Constat et effectif','Premier contrôle'],others.map(group=>[severityLabel(group),group.title+'\n'+metric(group)+'\n'+(group.symptom||group.impact||'')+basePdfText(group),action(group)]),[65,270,180]);
     }
     const infos=groups.filter(group=>severity(group)==='info'&&!handled.has(group.id));
     if(infos.length)add(infos.length+' type(s) d’information complémentaire(s) dans le rapport web.','note');

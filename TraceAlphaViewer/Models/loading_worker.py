@@ -144,8 +144,16 @@ def _run(request, send):
                 sources = metadata.get('sources') or ([metadata] if metadata.get('filepath') else [])
                 robot_outcomes = (analyze_rangements(sources, request.get('omega_paths', ()),
                                                     include_alpha_only=False) if sources else None)
+                from Models.alpha_database import find_database, read_database
+                alpha_database = None
+                if database := find_database(sources, metadata.get('identity')):
+                    from Models.worker_process_tree import own_process_tree
+                    # Une annulation arrête aussi le lecteur 32 bits et libère la copie de session.
+                    own_process_tree()
+                    alpha_database = read_database(database, request.get('session'), sources)
                 path = write_diagnostic_report(request['incidents'], output_dir=output_dir, frames=frames,
-                                               source_name=request.get('source_name', ''), robot_outcomes=robot_outcomes)
+                                               source_name=request.get('source_name', ''), robot_outcomes=robot_outcomes,
+                                               alpha_database=alpha_database)
                 send('result', str(path.resolve()))
         send('done', {})
         return

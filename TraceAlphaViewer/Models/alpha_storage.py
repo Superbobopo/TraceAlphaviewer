@@ -15,6 +15,7 @@ from Models.identification_analysis import _RESULT, identification_cycles, unkno
 from Models.occurrence_order import recent_proofs
 from Models.robot_drain import _DRAIN_START, _LIST_END, _REMOVE, _t5_suffix_reason
 from Models.t5_removal_analysis import _CONFIRMATION as _WIDTH_REMOVAL, _REASON as _WIDTH_REMOVAL_REASON
+from Models.alpha_messages import TOO_CLOSE as _TOO_CLOSE
 from Models.robot_trace import (
     ALPHA_CAMERA_SERIAL, ALPHA_MEASUREMENT, ALPHA_SERIAL_HISTORY, ALPHA_VALID_BOX, STAMP,
     clock_label, dated_rows, source_stat,
@@ -54,6 +55,7 @@ class _Passage:
     changed: tuple | None = None
     removed: tuple | None = None
     width_removal: tuple | None = None
+    too_close: tuple | None = None
     cleared: tuple | None = None
     evacuated: tuple | None = None
     drain: tuple | None = None
@@ -220,6 +222,9 @@ def _collect(rows, repeated=None, pick_lines=None):
                         removed[2] in (passage.reference, passage.changed[2] if passage.changed else None)):
                     drained[passage.identity] = (passage, (line, tick))
             withdrawals.clear()
+        elif 'A DETRUIRE' in raw and (match := _TOO_CLOSE.search(raw)):
+            if passage := active.get(int(match[2])):
+                passage.too_close = (line, tick)
         elif 'largeur lue sur T5' in raw and _WIDTH_REMOVAL_REASON.search(raw):
             width_removal = (line, tick, local_tick)
         elif width_removal and 'Suppr.' in raw and (match := _WIDTH_REMOVAL.search(raw)):
@@ -509,7 +514,9 @@ def _before_pick_occurrence(passage, reason, issue, camera, repeat, name, offset
     elif passage.removed:
         group, proof = 'individual', passage.removed
         reference = passage.changed[2] if passage.changed else passage.reference
-        detail = _t5_suffix_reason(reference) or (issue[0] if issue else 'removal_reason_unknown')
+        detail = _t5_suffix_reason(reference) or (issue[0] if issue else
+                                                   'removed_too_close' if passage.too_close else 'removal_reason_unknown')
+        steps += ((passage.too_close, 'Boîte trop proche'),)
     elif passage.cleared:
         group, detail, proof = 'uncertain', 't5_clear_logged', passage.cleared
     else:

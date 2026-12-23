@@ -15,4 +15,9 @@ node_modules/
 TraceAlphaViewer/report_app/out/
 TraceAlphaViewer/.trace_work/
 TraceAlphaViewer/bin/
+TraceAlphaViewer/_build_version.py
+TraceAlphaViewer/_build_secret.py
 native/folder_engine/target/
+# Bases Alpha de clients, jamais versionnées
+*.[mM][dD][bB]
+*.[lL][dD][bB]

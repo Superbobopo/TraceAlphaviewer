@@ -3,6 +3,7 @@ Generation d'un rapport HTML local pour les diagnostics.
 """
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
 from itertools import chain
 import html
@@ -24,6 +25,12 @@ from Models.robot_drain import drain_box_text
 from Models.c2_analysis import signal_metric_text
 from Models.c5_analysis import c5_metric_text
 from Models.priority_impact import order_impact, prepare_impact, IMPACT_CODES
+from Models.alpha_messages import (BOX_LOOP, DIMENSIONS_REFUSED, HOST_REFUSED, MESSAGE_CODES, T3_LOST, host_lines,
+                                   host_metrics, loop_lines, lost_lines, lost_metrics, message_severity,
+                                   metric_text as message_metric_text, plural, refusal_lines)
+from Models.box_loops import loop_metrics, refusal_metrics
+from Models.alpha_enrichment import (CAMERA_MUTE, CAMERA_SETTING, annotate, base_incidents, box_notes, enrich_cameras,
+                                     enrich_groups, is_base_code, looping_boxes, lost_origins, public_base, refused_boxes)
 from Models.trace_observations import OBSERVATION_CODES, observation_metric_text, observation_is_priority
 from Models.diagnostic_summary import normalize_summary_incidents, t4_metric_text, T4_CHECK, T4_SYMPTOM, repeated_fault_severity
 from Models.health_radar import build_health_radar, impact_color
@@ -39,7 +46,7 @@ _SEVERITY_LABELS = {
 _SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2}
 _REFERENCE_REJECTION_CODES = {'REFERENCE_ABSENT', 'REFERENCE_NON_ALPHATISABLE'}
 _SIGNAL_CODES = {'C2_SIGNAL_ANOMALY', 'C3_SIGNAL_ANOMALY'}
-_STRUCTURED_PROOF_CODES = _REFERENCE_REJECTION_CODES | _SIGNAL_CODES | {'C5_SIGNAL_ANOMALY', 'T5_DRIVE_SUSPECTED', 'T5_BOX_REMOVED_UNMEASURED'} | OBSERVATION_CODES
+_STRUCTURED_PROOF_CODES = _REFERENCE_REJECTION_CODES | _SIGNAL_CODES | {'C5_SIGNAL_ANOMALY', 'T5_DRIVE_SUSPECTED', 'T5_BOX_REMOVED_UNMEASURED'} | OBSERVATION_CODES | MESSAGE_CODES
 
 _FAMILY_LABELS = {
     "motors": "Communication moteurs",
@@ -53,6 +60,7 @@ _FAMILY_LABELS = {
     "dimensions": "Dimensions",
     "robot": "Robot/vidage",
     "system": "Carte Alpha",
+    "host": "Logiciel pharmacie (HOST)",
     "other": "Autre",
 }
 
@@ -90,6 +98,10 @@ def _duration_label(start: float, end: float) -> str:
 
 def _metric_from_summary(summary: str, code: str, occurrence_count: int, metrics=None) -> str:
     metrics = metrics or {}
+    if code in MESSAGE_CODES:
+        return message_metric_text(code, occurrence_count)
+    if is_base_code(code):
+        return str(metrics.get('base_text') or summary)
     if code == '-88' and 'max_24h_count' in metrics:
         return f"{occurrence_count} tentative(s) en erreur · {metrics['max_24h_count']} au maximum sur 24 h"
     if code == '-43' and 'confirmed_recovery_count' in metrics:
@@ -146,6 +158,8 @@ def _metric_from_summary(summary: str, code: str, occurrence_count: int, metrics
 def _family_for(belt: str, code: str, title: str) -> str:
     if code=='MOTOR_COMM':return 'motors'
     if code=='DP_MISSING':return 'references'
+    if code == HOST_REFUSED:
+        return 'host'
     text = f"{belt} {code} {title}".upper()
     if code == 'DemVidageComplet':
         return 'robot'
@@ -161,7 +175,7 @@ def _family_for(belt: str, code: str, title: str) -> str:
         return "dimensions"
     if code in {"UNKNOWN", "CAM-NO-READ"} or belt == "IDENTIF":
         return "camera"
-    if code == "CUBESTOP_C4_BLOCKED" or belt in {"EA", "T2"} or (belt == "T3" and code in {"-43", "-48"}):
+    if code == "CUBESTOP_C4_BLOCKED" or belt in {"EA", "T2"} or (belt == "T3" and code in {"-43", "-48", "T3_WEIGHT", T3_LOST}):
         return "t2"
     if code == "C9_WIDTH_INVALID" or "C9" in text or belt == "T5":
         return "t5"
@@ -367,6 +381,10 @@ def _field_explanation(group: dict[str, object], total_boxes: int, c9_massive: b
         return str(group['metric']), T4_SYMPTOM, T4_CHECK
     if code == 'TURNTABLE_COMMAND':
         return str(group['symptom']), str(group['symptom']), str(group['checks'][0])
+    if code in (CAMERA_MUTE, CAMERA_SETTING):
+        return str(group['metric']), str(group['symptom']), str(group['checks'][0])
+    if code in MESSAGE_CODES or is_base_code(code):
+        return str(group['symptom']), str(group['symptom']), str(group['checks'][0])
     if code in OBSERVATION_CODES:
         return str(group['metric']),str(group['symptom']),str(group['checks'][0])
     if code == 'DemVidageComplet':
@@ -508,6 +526,10 @@ def _field_severity_for(group: dict[str, object], total_boxes: int, c9_massive: 
 
     if code == "ALPHA_CARD_RESET":
         return alpha_reset_severity(count, group.get('metrics') or {})
+    if code in MESSAGE_CODES:
+        return message_severity(group)
+    if is_base_code(code):
+        return str(group['metrics'].get('field_severity', 'info'))
     if code == 'DemVidageComplet':
         return 'error' if drain_is_critical(group.get('metrics')) else 'info'
 
@@ -548,6 +570,10 @@ def _field_priority_score(group: dict[str, object]) -> int:
     belt = str(group["belt"])
     code_bonus = {
         "T5_DRIVE_SUSPECTED": 140,
+        "READER_SILENT": 120,
+        "CAMERA_MUTE": 125,
+        "HOST_REFUSED": 70,
+        "BOX_LOOP": 80,
         "C9_WIDTH_INVALID": 100,
         "T5_STALE_UNMEASURED_BOX": 20,
         "CUBESTOP_C4_BLOCKED": 110,
@@ -751,6 +777,23 @@ def _group_incidents(incidents: list[DiagnosticIncident]) -> list[dict[str, obje
             group['ratio_explanation'] = ('Part des boîtes évacuées parmi les sorties comptabilisées : '
                 'évacuées / (évacuées + prises confirmées). Les prises confirmées excluent les vidages. '
                 "Ce ratio ne mesure pas les tentatives de prise ratées ; les bilans incomplets restent dans le détail.")
+        if code == HOST_REFUSED:
+            group['metrics'] = host_metrics([row for item in group['incidents'] for row in item['metrics']['refusals']])
+            group['business_lines'] = host_lines(group['metrics'])
+        elif code == T3_LOST:
+            group['metrics'] = lost_metrics([row for item in group['incidents'] for row in item['metrics'].get('boxes', ())])
+            group['business_lines'] = lost_lines(group['metrics'])
+        elif code == BOX_LOOP:
+            metrics = [item['metrics'] for item in group['incidents']]
+            group['metrics'] = loop_metrics([box for row in metrics for box in row['boxes']],
+                                            sum(row['passage_total'] for row in metrics))
+            group['occurrence_count'] = len(group['metrics']['boxes'])
+            group['business_lines'] = loop_lines(group['metrics'])
+        elif code == DIMENSIONS_REFUSED:
+            group['metrics'] = refusal_metrics([row for item in group['incidents'] for row in item['metrics'].get('refusals', ())])
+            group['business_lines'] = refusal_lines(group['metrics'])
+        elif is_base_code(code) or code in MESSAGE_CODES and code != 'READER_SILENT':
+            group['business_lines'] = []
         group["duration"] = _duration_label(float(group["start_time"]), float(group["end_time"]))
         group["metric"] = _metric_from_summary(str(group["summary"]), code, int(group["occurrence_count"]), group['metrics'])
         if code == "T5_STALE_UNMEASURED_BOX":
@@ -807,7 +850,7 @@ def _priority_groups(grouped: list[dict[str, object]]) -> list[dict[str, object]
 
 
 def _zone_summary(grouped: list[dict[str, object]]) -> list[dict[str, object]]:
-    order = ["system", "motors", "references", "camera", "t2", "t4", "t5", "dimensions", "robot", "other"]
+    order = ["system", "motors", "references", "camera", "t2", "t4", "t5", "dimensions", "robot", "host", "other"]
     summaries: dict[str, dict[str, object]] = {
         family: {
             "family": family,
@@ -914,7 +957,7 @@ def _evidence_selection(group):
         rows = group['metrics']['segments'] if group['code'] == 'diffT4' else group['incidents']
         lines = set()
         for row in rows:
-            if group['code'] in _STRUCTURED_PROOF_CODES | {'diffT4'} and row.get('examples'):
+            if (group['code'] in _STRUCTURED_PROOF_CODES | {'diffT4'} or is_base_code(group['code'])) and row.get('examples'):
                 lines.update(sample['line'] for sample in row['examples'])
             else:
                 lines.update(row.get('event_lines') or [row['last_line']])
@@ -922,6 +965,10 @@ def _evidence_selection(group):
                 if group['belt'] == 'T3' and group['code'] == '-43' and recovery:
                     lines.add(recovery['line'])
     ordered = sorted(lines, reverse=True)
+    if group['code'] == BOX_LOOP:
+        # Les boucles les plus longues d'abord : ce sont les boîtes à retirer.
+        passages = {sample['line']: sample['passages'] for row in group['incidents'] for sample in row['examples']}
+        ordered.sort(key=lambda line: -passages[line])
     if group['code'] == 'TURNTABLE_COMMAND':
         refused = {episode['first_line'] for row in group['incidents']
                    for episode in row['metrics'].get('episodes', []) if episode.get('outcome') == 'refused'}
@@ -939,6 +986,8 @@ def _compact_evidence_payload(group):
 
     def metrics_summary(metrics):
         result = {key: value for key, value in metrics.items() if key not in {'episodes', 'segments', 'daily'}}
+        if group['code'] == DIMENSIONS_REFUSED:
+            result.pop('refusals', None)
         if group['code'] == 'CAMERA_CODE_MODE':
             result['readers'] = sorted({row['reader'] for row in metrics.get('episodes', [])})
         if 'daily' in metrics:
@@ -957,14 +1006,16 @@ def _compact_evidence_payload(group):
 def _prepare_robot_outcomes(outcomes, navigation, frames, radar, good, breakdown=None):
     if outcomes is None:
         return None
-    outcomes = deepcopy({key: value for key, value in outcomes.items() if key != '_alpha_pick_sources'})
+    outcomes = deepcopy({key: value for key, value in outcomes.items() if not key.startswith('_')})
     if good and breakdown and breakdown.get('version') == 1:
         confirmed = good['count'] + sum(breakdown.get('confirmed', {}).values())
         missing = max(0, confirmed - outcomes['picks'])
         outcomes['picks'] += missing
         outcomes['counts']['unmatched'] += missing
     examples = chain(outcomes['examples'].values(),
-                     (family['examples'] for family in outcomes.get('unknown_followups', {}).values()))
+                     (family['examples'] for family in outcomes.get('unknown_followups', {}).values()),
+                     (family['examples'] for groups in outcomes.get('destination_breakdowns', {}).values()
+                      for family in groups.values()))
     samples = {sample['line']: sample for rows in examples for sample in rows}
     for index, sample in enumerate(samples.values()):
         line = sample['line']
@@ -1005,11 +1056,46 @@ def _prepare_robot_outcomes(outcomes, navigation, frames, radar, good, breakdown
         axis.update(label='Rangements confirmés', display_lines=['Rangements', 'confirmés'],
                     value=proportion, rate=proportion, color=impact_color(None if partial else proportion),
                     numerator=stored, denominator=total, unit='rangements confirmés',
-                    population='passages Alpha', explanation="Dépôts en stock confirmés par Oméga.",
+                    population='passages Alpha', explanation="Rangements confirmés par Oméga sur les étagères ou dans les goulottes.",
                     coverage='partial' if partial else 'observed', hide_rate=True)
     else:
         axes.remove(axis)
     return outcomes
+
+
+def _host_refused(grouped, outcomes):
+    """Suite des boîtes refusées par le HOST après leur prise, d'après les traces Oméga."""
+    group = next((group for group in grouped if group['code'] == HOST_REFUSED), None)
+    if group is None:
+        return None
+    boxes = refused_boxes(grouped)
+    result = {'group_id': group['id'], 'count': int(group['occurrence_count'])}
+    if outcomes and outcomes.get('covered'):
+        followed = {box: category for box, category in outcomes.get('_alpha_destinations', ()) if box in boxes}
+        result['destinations'] = dict(Counter(followed.values()))
+        labels = (('stored', 'rangée par le robot malgré le refus', 'rangées par le robot malgré le refus'),
+                  ('returned', 'déposée en zone de retour Alpha', 'déposées en zone de retour Alpha'),
+                  ('omega_return', 'déposée en zone de retour Oméga', 'déposées en zone de retour Oméga'),
+                  ('ejected', 'sortie vers un client', 'sorties vers un client'),
+                  ('unknown', 'sans destination confirmée', 'sans destination confirmée'))
+        found = [plural(result['destinations'][key], one, many) for key, one, many in labels
+                 if result['destinations'].get(key)]
+        if found:
+            group['business_lines'].append(f"Suite dans Oméga : {', '.join(found)}.")
+    return result
+
+
+def _box_samples(value):
+    """Exemples portant une boîte, à tout niveau des bilans."""
+    if isinstance(value, dict):
+        if 'line' in value and (value.get('id_alpha') or value.get('box')):
+            yield value
+            return
+        value = value.values()
+    elif not isinstance(value, (list, tuple)):
+        return
+    for item in value:
+        yield from _box_samples(item)
 
 
 def _confirmed_storage_metric(outcomes, good):
@@ -1069,12 +1155,14 @@ def build_report_payload(
     source_name: str = '',
     trace_period=None,
     robot_outcomes=None,
+    alpha_database=None,
 ) -> dict[str, object]:
     from Models.box_navigation import explicit_box_ids
 
     metadata = getattr(frames, 'source_metadata', {})
     incidents = normalize_summary_incidents(normalize_robot_incidents(incidents),
                                             len(metadata.get('sources', [])) or None)
+    incidents = incidents + base_incidents(alpha_database, incidents)
     analysis = (frames.read_measurements() if hasattr(frames, 'read_measurements') else
                 analyze_measurements(frames if frames is not None else []))
     camera_stats = (frames.read_camera_report() if hasattr(frames, 'read_camera_report') else
@@ -1198,7 +1286,8 @@ def build_report_payload(
                 lines.sort()
                 start = len(examples)
                 evidence_count = len(lines)
-                if (group['code'] in _STRUCTURED_PROOF_CODES or group['code'] == 'diffT4') and incident['examples']:
+                if (group['code'] in _STRUCTURED_PROOF_CODES or group['code'] == 'diffT4'
+                        or is_base_code(group['code'])) and incident['examples']:
                     proofs = sorted(incident['examples'], key=lambda sample: sample['line'])
                     evidence_count = incident['count'] if group['code'] in _SIGNAL_CODES else len(proofs)
                     examples.extend(dict(sample, incident_line=incident['first_line']) for sample in proofs if selected(sample))
@@ -1228,7 +1317,8 @@ def build_report_payload(
         examples = group['examples']
         for index, sample in enumerate(examples):
             sample.update(id=f"{group['id']}:{index}", group_id=group['id'])
-            if 'measured' not in sample and group['code'] not in _STRUCTURED_PROOF_CODES | {'DemVidageComplet'}:
+            if ('measured' not in sample and group['code'] not in _STRUCTURED_PROOF_CODES | {'DemVidageComplet'}
+                    and not is_base_code(group['code'])):
                 targets.setdefault(sample['line'], []).append((group['belt'], sample))
             wanted.update(range(max(1, sample['line'] - 2), sample['line'] + 3))
             for line in set(sample.get('sources', {}).values()) - {0}:
@@ -1290,6 +1380,8 @@ def build_report_payload(
             sample['context'] += [{'line': n, 'text': raw[n][0]} for n in sorted(set(sample.get('sources', {}).values()) - present) if n in raw]
             if sample['line'] in raw:
                 sample['time_str'] = raw[sample['line']][1]
+        if group['code'] == BOX_LOOP:
+            group['examples'].sort(key=lambda sample: -sample['passages'])
         group['representative_ids'] = [s['id'] for s in representative_samples(group['examples'], code=group['code'])]
         group['requires_regeneration'] = (group['code'] in _DIMENSION_CODES - {'ORIENTATION'} and any(
             row.get('measurement_stats', {}).get('axis_diagnostics_version', 1) < 2 for row in group['incidents']))
@@ -1350,6 +1442,9 @@ def build_report_payload(
                     sample.update(navigation_id=f'robot-example:{index}', box_navigation=preview)
     _apply_field_severity(grouped, total_boxes)
     grouped = order_impact(grouped)
+    rises = enrich_groups(grouped, alpha_database)
+    if alpha_database and alpha_database.get('covered'):
+        camera_stats = enrich_cameras(camera_stats, alpha_database)
     counts = {
         "error": sum(1 for group in grouped if group.get("field_severity") == "error"),
         "warning": sum(1 for group in grouped if group.get("field_severity") == "warning"),
@@ -1416,6 +1511,7 @@ def build_report_payload(
     health_radar = build_health_radar(getattr(frames, 'health_observations', None), grouped,
                                      camera=camera_stats, measurements=analysis['summary'])
     pick_sources = None if robot_outcomes is None else robot_outcomes.get('_alpha_pick_sources', ())
+    host_refused = _host_refused(grouped, robot_outcomes)
     robot_outcomes = _prepare_robot_outcomes(robot_outcomes, navigation, frames, health_radar,
                                              camera_stats.get('good_boxes'), camera_stats.get('robot_pick_breakdown'))
     confirmed_storage = _confirmed_storage_metric(robot_outcomes, camera_stats.get('good_boxes'))
@@ -1425,6 +1521,10 @@ def build_report_payload(
         grouped_unknown = qualified_picks['reasons'].get('unknown_cb1_cb2', 0)
         if unknown['count'] != grouped_unknown:
             qualified_picks['camera_unknown_total'] = unknown['count']
+    notes = box_notes(alpha_database, refused_boxes(grouped), lost_origins(grouped), looping_boxes(grouped))
+    if notes:
+        annotate(_box_samples([[group['examples'] for group in grouped], robot_examples, qualified_picks, before_pick,
+                               robot_outcomes]), notes)
     for group in grouped:
         if group['code'] not in _DIMENSION_CODES:
             _compact_evidence_payload(group)
@@ -1454,6 +1554,8 @@ def build_report_payload(
         **({'robot_outcomes': robot_outcomes,
             'confirmed_storage': confirmed_storage}
            if robot_outcomes is not None else {}),
+        **({'host_refused': host_refused} if host_refused else {}),
+        **({'alpha_database': public_base(alpha_database, rises)} if alpha_database is not None else {}),
         "families": [
             {"id": "all", "label": _FAMILY_LABELS["all"]},
             {"id": "critical", "label": _FAMILY_LABELS["critical"]},
@@ -1466,6 +1568,7 @@ def build_report_payload(
             {"id": "references", "label": _FAMILY_LABELS["references"]},
             {"id": "dimensions", "label": _FAMILY_LABELS["dimensions"]},
             {"id": "robot", "label": _FAMILY_LABELS["robot"]},
+            {"id": "host", "label": _FAMILY_LABELS["host"]},
             {"id": "other", "label": _FAMILY_LABELS["other"]},
         ],
     }
@@ -1513,9 +1616,11 @@ def write_diagnostic_report(
     source_name: str = '',
     trace_period=None,
     robot_outcomes=None,
+    alpha_database=None,
 ) -> Path:
     payload = build_report_payload(incidents, frames=frames, source_name=source_name,
-                                   trace_period=trace_period, robot_outcomes=robot_outcomes)
+                                   trace_period=trace_period, robot_outcomes=robot_outcomes,
+                                   alpha_database=alpha_database)
     if output_dir is None:
         from Models.report_storage import pharmacy_directory
         output_dir = pharmacy_directory(reports_dir(), payload)

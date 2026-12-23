@@ -150,7 +150,7 @@ def main():
                 identity = read_source_identity(path)
                 assert frames.source_metadata.get('identity') == identity, 'Identite de source differente dans le .exe'
                 expected = build_report_payload(expected_diagnostics, frames=frames,
-                    trace_period=frames.trace_period, robot_outcomes=analyze_rangements([frames.source_metadata]))
+                    trace_period=frames.trace_period, robot_outcomes=analyze_rangements([frames.source_metadata], include_alpha_only=False))
                 payload.pop('generated_at', None)
                 expected.pop('generated_at', None)
                 assert payload == json.loads(json.dumps(expected)), 'Rapport different du code source'
