@@ -1,5 +1,18 @@
 # Journal des interventions
 
+## 2026-12-24 — Suite des boîtes déposées en zone de retour Alpha
+
+Le rapport affichait « Pas de suite retrouvée » pour 503 dépôts sur 690 à Lafayette Centrale. La longueur des traces n’était pas en cause : la suite dépendait du seul numéro de série lu par les caméras, absent de 449 de ces boîtes.
+
+- Suites certaines : le numéro de série suffit désormais sans limite de 30 minutes après le dépôt, ni de 5 minutes entre la caméra et T5. La fiche envoyée au robot sert de repli.
+- Suites probables : sans numéro de série, une boîte est reconnue à ses dimensions, son poids, son produit et son lot si elle est seule à correspondre dans les 30 minutes. Elles restent séparées des suites certaines, avec les mesures avant et après.
+- Suites non établies : la raison remplace « Pas de suite retrouvée ».
+- Le parcours d’une boîte s’affiche sur la bonne ligne quand plusieurs traces Alpha sont réunies.
+
+À Lafayette Centrale : 225 suites certaines (187 avant), 134 probables et 331 non établies.
+
+Contrôles réussis : règle des suites probables notée sur neuf récupérations en masquant les numéros de série connus, 1 628 réponses justes sur 1 704 (96,5 % avec balance, 93,4 % sans) ; les 70 validateurs applicables, dont cinq nouveaux tests dans `validate_omega_analysis` ; rapport réel identique hors suites, généré en 13 secondes comme avant ; panneau relu hors écran à 1 860 et 390 px. EXE reconstruit (2026.12.24.1403) et validé par `validate_exe.py`.
+
 ## 2026-12-24 — Rapport web généré trois fois plus vite
 
 Sur une récupération avec une trace Alpha de 85 Mo, quatorze traces Oméga (188 Mo) et la base, la génération passe de 41 à 13 secondes environ, sans changement de contenu :

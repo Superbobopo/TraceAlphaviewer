@@ -741,11 +741,15 @@
     atypical:'Séquence atypique après échec de rangement',
   };
   const omegaAfterLabels={stored:'Rangée ensuite',returned:'Revenue une nouvelle fois',omega_return:'Déposée en retour Oméga',
-    ejected:'Sortie client',read:'Relue, sans nouvelle prise',unknown:'Reprise, destination à vérifier',
+    ejected:'Sortie client',read:'Revue, sans nouvelle prise',unknown:'Reprise, destination à vérifier',
     unmatched:'Reprise, sans suivi Oméga',unlinked:'Pas de suite retrouvée'};
+  const omegaLostLabels={similar:'Plusieurs boîtes semblables, impossible de trancher',not_seen:'Aucune boîte semblable en 30 minutes',
+    serial_unseen:'Numéro de série jamais relu',ended:'Fin de la trace ou de l’activité peu après',unlinked:omegaAfterLabels.unlinked};
+  /* Une suite probable garde sa propre valeur : elle ne se mélange jamais aux suites certaines. */
+  const omegaAfterCode=sample=>sample.after_probable?`probable:${sample.after_return}`:sample.after_return;
   const omegaAfterColor=code=>omegaDestinationDetails[code]?.[0]||(code==='read'?'#38739e':'#a6b6c5');
   const omegaStepLabels={...omegaLabels,stored:'Rangement confirmé',returned:'Dépôt en zone de retour Alpha',
-    omega_return:'Dépôt en zone de retour Oméga',ejected:'Sortie client',read:'Relecture caméra'};
+    omega_return:'Dépôt en zone de retour Oméga',ejected:'Sortie client',read:'Revue par l’Alpha'};
   const omegaHeadlines={
     stored:['rangement confirmé','rangements confirmés'],returned:['dépôt en zone de retour Alpha','dépôts en zone de retour Alpha'],
     omega_return:['dépôt en zone de retour Oméga','dépôts en zone de retour Oméga'],ejected:['sortie client','sorties client'],
@@ -793,9 +797,9 @@
   const omegaCell=(main,detail='')=>main?`${esc(main)}${detail?`<small>${esc(detail)}</small>`:''}`:detail?`<small>${esc(detail)}</small>`:'';
   function omegaAfterCell(sample) {
     if(!sample.after_return)return '';
-    const next=sample.repass;
-    const label=[next?.id_alpha?`IdA ${next.id_alpha}`:'',next?.time?`à ${omegaMoment(next.time).clock}`:''].filter(Boolean).join(' ');
-    return `<span class='omega-after' style='--segment:${omegaAfterColor(sample.after_return)}'>${esc(omegaAfterLabels[sample.after_return]||'Suite à vérifier')}</span>
+    const next=sample.repass, {day,clock}=omegaMoment(next?.time);
+    const label=[next?.id_alpha?`IdA ${next.id_alpha}`:'',day&&day!==omegaMoment(sample.time).day?`le ${day.slice(0,5)}`:'',clock?`à ${clock}`:''].filter(Boolean).join(' ');
+    return `<span class='omega-after' style='--segment:${omegaAfterColor(sample.after_return)}'>${esc(omegaAfterText(omegaAfterCode(sample)))}</span>
       ${label?next.navigation_id?`<button type='button' class='trace-line' data-source-navigate='${esc(next.navigation_id)}' title='Afficher cette suite dans le viewer' disabled>${esc(label)}</button>`:`<small>${esc(label)}</small>`:''}`;
   }
   /* Colonnes utiles à chaque destination. Celles qui restent vides sont retirées. */
@@ -833,14 +837,20 @@
       action?.attributed?'Action suivante attribuée':'Commande suivante observée';
     return `<div class='omega-proof-columns'><section><h4>Déroulé dans Oméga</h4>${sample.proof?.length?omegaProofList(sample.proof,sample.time):'<p class="report-note">Aucune ligne Oméga rapprochée de cette prise.</p>'}
       ${action?`<h4 class='omega-next-heading'>${heading}</h4>${omegaProofList(action.evidence,sample.time)}`:''}</section>
-      <section><h4>Côté Alpha</h4>${omegaProofList(alpha,sample.time)}</section></div>${chain?omegaChainHtml(chain):''}`;
+      <section><h4>Côté Alpha</h4>${omegaProofList(alpha,sample.time)}${omegaMeasuresHtml(sample.repass?.measures)}</section></div>${chain?omegaChainHtml(chain):''}`;
+  }
+  function omegaMeasuresHtml(measures) {
+    if(!measures)return '';
+    const [before,after]=measures.map(([height,width,length,weight])=>`${length} × ${width} × ${height} mm${weight?`, ${number(weight)} g`:''}`);
+    return `<p class='report-note omega-measures'><strong>Suite probable</strong>, d’après les mesures : ${esc(before)} avant le dépôt, ${esc(after)} au retour.</p>`;
   }
   function omegaChainHtml(steps) {
     return `<section class='omega-chain'><h4>Parcours de cette boîte · ${integer(steps.length)} étapes</h4>
-      <p class='report-note'>Boîte suivie par son code produit et son numéro de série.</p>
+      <p class='report-note'>${steps.some(step=>step.probable)?'Boîte suivie par son numéro de série ou, pour les étapes probables, par ses mesures.':
+        'Boîte suivie par son code produit et son numéro de série.'}</p>
       <ol>${steps.map(step=>{
         const {day,clock}=omegaMoment(step.time);
-        const detail=[step.category==='stored'?step.destination:'',step.id_alpha?`IdA ${step.id_alpha}`:''].filter(Boolean).join(' · ');
+        const detail=[step.category==='stored'?step.destination:'',step.id_alpha?`IdA ${step.id_alpha}`:'',step.probable?'probable':''].filter(Boolean).join(' · ');
         return `<li style='--segment:${omegaAfterColor(step.category)}'><details><summary><time title='${esc(day)}'>${esc(clock)}</time><strong>${esc(omegaStepLabels[step.category]||'Suite à vérifier')}</strong><span>${esc(detail)}</span></summary>
           ${omegaProofList([...(step.alpha_proof||[]),...(step.proof||[])],step.time)}</details></li>`;
       }).join('')}</ol></section>`;
@@ -849,7 +859,7 @@
   function omegaChains(outcomes) {
     const chains=new Map();
     for(const {steps} of outcomes?.repasses?.chains||[])
-      for(const step of steps)for(const proof of step.alpha_proof||[])chains.set(proof.line,steps);
+      for(const step of steps)for(const proof of step.alpha_proof||[])chains.set(proof.alpha_line??proof.line,steps);
     return chains;
   }
   function omegaSamples(outcomes) {
@@ -863,12 +873,23 @@
         <span>${esc(label)}</span><b>${integer(count)}</b><small>${number(100*count/total)} %</small>
         <i style='--part:${100*count/total}%${color?`;--segment:${color}`:''}' aria-hidden='true'></i></button>`).join('')}</section>`;
   }
-  const omegaTally=(rows,value,label)=>{
+  const omegaTally=(rows,value,label,color=()=>'')=>{
     const totals=new Map();
     for(const row of rows)totals.set(value(row),(totals.get(value(row))||0)+1);
-    return [...totals].sort((a,b)=>b[1]-a[1]).map(([code,count])=>[code,label(code),count,label===omegaAfterText?omegaAfterColor(code):'']);
+    return [...totals].sort((a,b)=>b[1]-a[1]).map(([code,count])=>[code,label(code),count,color(code)]);
   };
-  const omegaAfterText=code=>omegaAfterLabels[code]||'Suite à vérifier';
+  const omegaAfterText=code=>code?.startsWith('probable:')?`${omegaAfterText(code.slice(9))}, probable`:
+    omegaAfterLabels[code]||omegaLostLabels[code]||'Suite à vérifier';
+  /* Trois groupes séparés : suites prouvées par la série, suites probables, puis raisons des suites manquantes. */
+  function omegaAfterFacts(all,count,filter) {
+    const lost=sample=>sample.after_return in omegaLostLabels;
+    return [['Suite certaine, même numéro de série',sample=>!sample.after_probable&&!lost(sample)],
+      ['Suite probable, mêmes mesures',sample=>sample.after_probable],['Suite non établie',lost]].map(([title,keep])=>{
+      const rows=all.filter(keep);
+      return rows.length?omegaFactsHtml(`${title} · ${integer(rows.length)}`,'after',
+        omegaTally(rows,omegaAfterCode,code=>omegaAfterText(code.replace('probable:','')),code=>omegaAfterColor(code.replace('probable:',''))),count,filter):'';
+    });
+  }
   function omegaPickDistributionHtml(outcomes,sections,active,open,refused={},filter=null,page=0) {
     const {key,count,label,description}=active;
     const groups=omegaGroups(outcomes,key);
@@ -880,13 +901,13 @@
     const facts=[];
     if(key==='returned'&&complete){
       facts.push(omegaFactsHtml('Motif relevé par l’Alpha','motive',omegaTally(all,motive,code=>code),count,filter));
-      facts.push(omegaFactsHtml('Que devient la boîte ensuite ?','after',omegaTally(all,sample=>sample.after_return,omegaAfterText),count,filter));
+      facts.push(...omegaAfterFacts(all,count,filter));
     }
     if(groups.length>1)facts.push(omegaFactsHtml(omegaGroupTitles[key]||'Répartition','kind',
       groups.map(([kind,family])=>[kind,omegaGroupLabel(key,kind,family),family.count]),count,filter));
     const family=filter?.by==='kind'?groups.find(([kind])=>kind===filter.value)?.[1]:null;
     const rows=family?family.examples:!filter?all:
-      all.filter(sample=>(filter.by==='motive'?motive(sample):sample.after_return)===filter.value);
+      all.filter(sample=>(filter.by==='motive'?motive(sample):omegaAfterCode(sample))===filter.value);
     const total=family?family.count:filter?rows.length:count;
     const filterLabel=!filter?'':filter.by==='kind'?omegaGroupLabel(key,filter.value,family):filter.by==='after'?omegaAfterText(filter.value):filter.value;
     const columns=omegaColumns(key,rows,kinds);
@@ -914,7 +935,7 @@
         ${key==='returned'&&count&&!groups.length?"<p class='report-note'>Régénérez le rapport avec les traces Oméga pour consulter tous les retours par scénario.</p>":''}
         ${key!=='stored'&&groups.length===1&&groups[0][0]!=='EMPTY'?`<p class='report-note'>${esc(omegaGroupTitles[key]||'Répartition')} : <strong>${esc(omegaGroupLabel(key,...groups[0]).replace(/^./,letter=>letter.toLowerCase()))}</strong>${count>1?' pour toutes ces prises':''}.</p>`:''}
         <div class='omega-detail ${facts.length?'has-facts':''}'>${facts.length?`<div class='omega-facts-list'>${facts.join('')}
-          <p class='report-note'>Cliquez sur une ligne pour filtrer la liste.${key==='returned'?' La suite est établie quand la même boîte est reconnue à son numéro de série dans les 30 minutes.':''}</p></div>`:''}${listing}</div></section>`;
+          <p class='report-note'>Cliquez sur une ligne pour filtrer la liste.${key==='returned'&&all.some(sample=>sample.after_probable)?' Une suite est probable quand une seule boîte revient dans les 30 minutes avec les mêmes dimensions, sans poids, produit ni lot différent. Lors des essais, elle était juste 95 fois sur 100.':''}</p></div>`:''}${listing}</div></section>`;
   }
   function omegaTrackingHtml(outcomes,open) {
     return `<section class='section robot-picks omega-tracking' id='bilan-prises-robot' tabindex='-1' aria-labelledby='robot-picks-title'>
@@ -1762,8 +1783,9 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
           [omegaBreakdownLabels[kind]||kind,integer(family.count)]),[395,120]);
       }
       if(outcomes.repasses){
-        const {stored_chains,unknown_returns}=outcomes.repasses;
-        add(`Parcours rangés après retour · ${integer(stored_chains)}. Dépôts dont la suite reste inconnue · ${integer(unknown_returns)}.`,'note');
+        const {stored_chains,unknown_returns,probable_returns=0,probable_stored_chains=0}=outcomes.repasses;
+        add(`Parcours rangés après retour · ${integer(stored_chains)}${probable_stored_chains?`, et ${integer(probable_stored_chains)} probables`:''}. `+
+          `${probable_returns?`Dépôts dont la suite est probable, d’après les mesures · ${integer(probable_returns)}. `:''}Dépôts dont la suite reste inconnue · ${integer(unknown_returns)}.`,'note');
       }
       if(outcomes.counts.unknown)add(`Destination à vérifier · ${integer(outcomes.counts.unknown)}.`,'note');
       const followups=omegaGroups(outcomes,'unknown');

@@ -867,7 +867,6 @@ class OmegaAnalysisTests(unittest.TestCase):
         for more in (
                 [(50, next_read), (50, next_read)],
                 [(40, 'version logiciel VBalpha: FICTIF'), (50, next_read)],
-                [(1811 + 1, next_read)],
                 [(50, next_read + '-AUTRE')],
                 [(50, next_read.replace(serial, 'AUTRE123456'))]):
             with self.subTest(more=more):
@@ -876,8 +875,10 @@ class OmegaAnalysisTests(unittest.TestCase):
                 self.assertEqual((repasses['linked_returns'], repasses['unknown_returns']), (0, 1))
                 self.assertEqual(repasses['chains'], [])
                 self.assertEqual(repasses['unknown_examples'][0]['id_alpha'], 100)
-        log(self.sources[0]['filepath'], initial + [(1811, next_read)])
-        self.assertEqual(analyze_rangements(self.sources, [path])['repasses']['linked_returns'], 1)
+        # Le numéro de série suffit, même longtemps après le dépôt.
+        for delay in (1811, 7200):
+            log(self.sources[0]['filepath'], initial + [(delay, next_read)])
+            self.assertEqual(analyze_rangements(self.sources, [path])['repasses']['linked_returns'], 1)
 
         # Deux retours concurrents ne revendiquent pas la même relecture.
         second = self.replay_passage(63, 101, 2, serial)
@@ -885,6 +886,143 @@ class OmegaAnalysisTests(unittest.TestCase):
         omega_log(path, [(3, 100, 1, returned), (63, 101, 2, returned)])
         repasses = analyze_rangements(self.sources, [path])['repasses']
         self.assertEqual((repasses['linked_returns'], repasses['unknown_returns']), (0, 2))
+
+    def passage_mesure(self, start, identity, *, product='FICTIF', size=(40, 31, 100), weight='25,4', lot='', serial='',
+                       pick=True):
+        width, height, length = size
+        card = '<Dc2>'.join(['', str(identity), 'Y', product, 'PRODUIT', str(width), str(height), str(length), weight,
+                             lot, serial, '0', '31/12/2028', '26/10/2026 15:26:00', '5400'])
+        rows = [(start, alpha_creation(identity).replace("'FICTIF'", f"'{product}'")),
+                (start + 2, alpha_measure(identity, *size).replace("'FICTIF'", f"'{product}'")),
+                (start + 3, f'UDP: Envoi le msg vers robot: @T9@ALPHA:T5-LIST-PACK@T5-State=FREE@{card}')]
+        return rows + [(start + 4, f'@T{identity}@OMEGA:T5-DEL-PACK@Ok@{identity}')] * pick
+
+    def suites(self, passages, stored=(), later=()):
+        returned = ["demande au gripper de vider tous ces produits (par 'EMPTY') sortie 99 ...",
+                    'GRIPPER EMPTY-NW 1x boîte(s)', "r rep ='OK'", '--> 80 mm de boite(s) vue(s)']
+        rows, cases = [], []
+        for start, identity, fields in passages:
+            rows += self.passage_mesure(start, identity, **fields)
+            if fields.get('pick', True):
+                cases.append((start, identity, identity, [f'ajout détail boite dans goul.: B1210 FICTIF id:R-{identity + 500}']
+                              if identity in stored else returned))
+        log(self.sources[0]['filepath'], sorted(rows + list(later), key=lambda row: row[0]))
+        path = omega_log(self.attachments / 'TracOmega001.old', cases)
+        outcomes = analyze_rangements(self.sources, [path])
+        return outcomes, {row['id_alpha']: (row['after_return'], row.get('after_probable', False))
+                          for group in outcomes['destination_breakdowns'].get('returned', {}).values()
+                          for row in group['examples']}
+
+    def test_suite_probable_par_les_mesures(self):
+        other = dict(size=(90, 60, 150), weight='80')
+        end = [(4000, 104, other)]
+        unknown = dict(product='ALPHA-INC-001')
+        cases = {
+            'retournée, lue au retour': ([(3, 100, unknown), (303, 101, dict(size=(31, 42, 98), weight='22,1', lot='A1', serial='XYZ123456'))],
+                                         ('stored', True)),
+            'sans balance': ([(3, 100, dict(weight='0')), (303, 101, dict(weight='0'))], ('stored', True)),
+            'trop rapide pour être la même': ([(3, 100, {}), (20, 101, {})], ('not_seen', False)),
+            'après 30 minutes': ([(3, 100, {}), (1900, 101, {})], ('not_seen', False)),
+            'poids différent': ([(3, 100, {}), (303, 101, dict(weight='32'))], ('not_seen', False)),
+            'dimensions différentes': ([(3, 100, {}), (303, 101, dict(size=(44, 31, 100)))], ('not_seen', False)),
+            'produit différent': ([(3, 100, {}), (303, 101, dict(product='AUTRE'))], ('not_seen', False)),
+            'lot différent': ([(3, 100, dict(lot='A1')), (303, 101, dict(lot='B2'))], ('not_seen', False)),
+            'code sans série puis avec série': ([(3, 100, dict(lot='A1')), (303, 101, dict(lot='A1', serial='XYZ123456'))],
+                                                ('not_seen', False)),
+            'deux boîtes semblables': ([(3, 100, {}), (303, 101, {}), (403, 102, {})], ('similar', False)),
+        }
+        for name, (passages, expected) in cases.items():
+            with self.subTest(name):
+                outcomes, after = self.suites(passages + end, stored=(101, 102))
+                self.assertEqual(after[100], expected)
+                repasses = outcomes['repasses']
+                self.assertEqual((repasses['linked_returns'], repasses['probable_returns'], repasses['stored_chains'],
+                                  repasses['probable_stored_chains']), (0, int(expected[1]), 0, int(expected[1])))
+                self.assertNotIn('XYZ123456', json.dumps({key: outcomes[key] for key in ('repasses', 'destination_breakdowns')}))
+        outcomes, after = self.suites([(3, 100, {}), (303, 101, dict(size=(41, 30, 102), weight='24,9')), *end], stored=(101,))
+        sample = outcomes['destination_breakdowns']['returned']['no_operation']['examples'][-1]
+        self.assertEqual(sample['repass']['measures'], [[31, 40, 100, 25.4], [30, 41, 102, 24.9]])
+        self.assertEqual([step.get('probable', False) for step in outcomes['repasses']['chains'][0]['steps']], [False, True])
+
+    def test_boite_qui_tourne_et_depots_concurrents(self):
+        other = dict(size=(90, 60, 150), weight='80')
+        # La même boîte revient deux fois : chaque passage finit en zone de retour avant le suivant.
+        _, after = self.suites([(3, 100, {}), (303, 101, {}), (603, 102, {}), (4000, 104, other)], stored=(102,))
+        self.assertEqual((after[100], after[101]), (('returned', True), ('stored', True)))
+        # Deux boîtes semblables attendent le même retour.
+        _, after = self.suites([(3, 100, {}), (13, 101, {}), (303, 102, {}), (4000, 104, other)], stored=(102,))
+        self.assertEqual((after[100], after[101]), (('similar', False), ('similar', False)))
+        # Une boîte suivie par sa série ne peut pas être le retour d'une autre.
+        serial = dict(lot='A1', serial='XYZ123456')
+        _, after = self.suites([(3, 100, serial), (13, 101, dict(product='ALPHA-INC-001')), (303, 102, serial),
+                                (4000, 104, other)], stored=(102,))
+        self.assertEqual((after[100], after[101]), (('stored', False), ('not_seen', False)))
+
+    def test_raisons_d_une_suite_manquante(self):
+        serial = dict(lot='A1', serial='XYZ123456')
+        _, after = self.suites([(3, 100, serial), (603, 101, dict(size=(90, 60, 150))), (4000, 104, dict(size=(70, 20, 90)))])
+        self.assertEqual({key: row[0] for key, row in after.items()}, {100: 'serial_unseen', 101: 'not_seen', 104: 'ended'})
+
+    def test_serie_relue_apres_une_longue_attente_devant_t5(self):
+        serial = 'ABC987654'
+        first, second = self.replay_passage(3, 100, 1, serial), self.replay_passage(63, 101, 2, serial)
+        second = second[:1] + [(second[0][0] + 900 + offset, text) for offset, (_, text) in enumerate(second[1:])]
+        log(self.sources[0]['filepath'], first + second)
+        returned = ["demande au gripper de vider tous ces produits (par 'EMPTY') sortie 99 ...",
+                    'GRIPPER EMPTY-NW 1x boîte(s)', "r rep ='OK'", '--> 80 mm de boite(s) vue(s)']
+        path = omega_log(self.attachments / 'TracOmega001.old',
+                         [(3, 100, 1, returned), (962, 101, 2, ['ajout détail boite dans goul.: B1210 FICTIF id:R-601'])])
+        outcomes = analyze_rangements(self.sources, [path])
+        sample, = outcomes['destination_breakdowns']['returned']['no_operation']['examples']
+        self.assertEqual((sample['after_return'], sample['repass']['id_alpha']), ('stored', 101))
+        self.assertNotIn('after_probable', sample)
+
+    def test_rapport_separe_suites_certaines_probables_et_manquantes(self):
+        from playwright.sync_api import sync_playwright
+
+        serial = dict(lot='A1', serial='XYZ123456')
+        result, _ = self.suites([(3, 100, serial), (13, 101, dict(size=(60, 50, 120))), (303, 102, serial),
+                                 (323, 103, dict(size=(61, 50, 119), weight='26')), (4000, 104, dict(size=(70, 20, 90)))],
+                                stored=(102, 103))
+        payload = build_report_payload([], source_name='Suites fictives')
+        payload['robot_outcomes'] = _prepare_robot_outcomes(result, None, None, None, None)
+        with patch('Models.diagnostic_report.build_report_payload', return_value=payload):
+            report = write_diagnostic_report([], self.root / 'rapport')
+        bridge = ReportBridge()
+        self.addCleanup(bridge.close)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel='msedge', headless=True)
+            page = browser.new_page()
+            errors = []
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            page.set_default_timeout(5000)
+            page.goto(bridge.register(report))
+            page.wait_for_selector('[data-connected=true]')
+            page.locator('button[data-pick-slice=returned]').click()
+            self.assertEqual(page.locator('.omega-facts h4').all_inner_texts()[1:4],
+                             ['Suite certaine, même numéro de série · 1', 'Suite probable, mêmes mesures · 1', 'Suite non établie · 1'])
+            page.locator('[data-omega-value="stored"][data-omega-by=after]').click()
+            rows = page.locator('.omega-case > summary')
+            self.assertEqual(rows.count(), 1)
+            self.assertIn('IdA 100', rows.inner_text())
+            page.locator('[data-omega-value="probable:stored"]').click()
+            self.assertEqual(rows.count(), 1)
+            for text in ('IdA 101', 'Rangée ensuite, probable', 'IdA 103'):
+                self.assertIn(text, rows.inner_text())
+            rows.click(position={'x': 5, 'y': 5})
+            self.assertIn('120 × 60 × 50 mm, 25,4 g avant le dépôt, 119 × 61 × 50 mm, 26,0 g au retour',
+                          page.locator('.omega-measures').inner_text())
+            self.assertIn('étapes probables', page.locator('.omega-chain').inner_text())
+            page.locator('[data-omega-value="ended"]').click()
+            self.assertIn('Fin de la trace ou de l’activité peu après', rows.inner_text())
+            with page.expect_download() as download:
+                page.locator('[data-pdf]').click()
+            import pypdfium2 as pdfium
+            with pdfium.PdfDocument(download.value.path()) as document:
+                text = ' '.join('\n'.join(p.get_textpage().get_text_range() for p in document).split())
+            self.assertIn('Parcours rangés après retour · 1, et 1 probables.', text)
+            self.assertFalse(errors, errors)
+            browser.close()
 
     def test_un_cycle_t5_efface_ne_fournit_pas_la_serie_a_une_prise(self):
         serial = 'ABC987654'

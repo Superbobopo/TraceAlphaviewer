@@ -1,6 +1,6 @@
 """Rapproche les prises Alpha et le trajet journalisé par Oméga."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from operator import itemgetter
 from pathlib import Path
@@ -13,6 +13,7 @@ from Models.robot_trace import (
     STAMP as _STAMP, TICKS_PER_DAY as _TICKS_PER_DAY,
     clock_label as _clock, dated_rows as _dated_rows, source_stat as _source_stat,
 )
+from Models.t5_list import t5_list_records as _t5_list_records
 
 
 _PICK = re.compile(r'@(T\d+)@OMEGA:T5-DEL-PACK@Ok@(\d+)\b', re.I)
@@ -64,7 +65,11 @@ _FOLLOWUP_ERROR = re.compile(r'\b(?:err(?:eur)?|d[eé]faut|[eé]chec)\s+(?:(?:lo
 _PUT_ERROR = re.compile(r'\b(?:err(?:eur)?|d[eé]faut|[eé]chec|NOK)\b.*?\b(PUT[EA])\b|\b(PUT[EA])\b.*?\b(?:err(?:eur)?|d[eé]faut|[eé]chec|NOK)\b', re.I)
 _FOLLOWUP_CODE = re.compile(r'\bCode:(\S+)', re.I)
 _OTHER_COMMAND = re.compile(r'\bGRIPPER\s+([A-Z]+(?:-[A-Z]+)?)\b')
+# Retour reconnu par ses mesures : trajet et écarts relevés sur des boîtes suivies par leur numéro de série.
 _REPASS_WINDOW = 30 * 60 * 10
+_REPASS_SHORTEST = 20 * 10
+_SIZE_TOLERANCE = 3
+_WEIGHT_TOLERANCE = 6
 _PROOF_LIMIT = 10
 
 
@@ -97,14 +102,30 @@ def _product_reference(reference):
     return reference and not reference.startswith('ALPHA-') and 'UNKNOW' not in reference
 
 
-def _alpha_source(source, *, replay_reads=None):
+def _t5_passage(identity, place, line, tick, proof):
+    return dict(id_alpha=identity, place=place, line=line, tick=tick, proof=proof, reading=None, pick_line=None,
+                product='', serial='', lot='', size=None, weight=0, deposit=None)
+
+
+def _read_t5_card(passage, fields):
+    """Poids, lot et numéro de série transmis au robot avant la prise."""
+    try:
+        passage['weight'] = float(fields[7].replace(',', '.'))
+    except ValueError:
+        passage['weight'] = 0
+    passage['lot'] = fields[8].strip()
+    serial = fields[9].strip()
+    passage['serial'] = serial if len(set(serial)) > 2 else ''
+
+
+def _alpha_source(source, *, replay_reads=None, t5_passages=None):
     path = Path(source['filepath'])
     match = _ALPHA_NAME.match(path.name)
     channel = int(match[1]) if match else None
     offset = source.get('line_offset', 0)
     name = source.get('name') or path.name
     picks, measurements, limits = [], [], []
-    active, camera, serial_at_t5 = {}, {}, {}
+    active, camera, on_t5 = {}, {}, {}
     pending = history = None
     old_epoch = previous_tick = None
     segment = 0
@@ -112,26 +133,46 @@ def _alpha_source(source, *, replay_reads=None):
         if epoch != old_epoch or (tick is not None and previous_tick is not None and tick // 10 < previous_tick // 10):
             active.clear()
             camera.clear()
-            serial_at_t5.clear()
+            on_t5.clear()
             pending = history = None
             segment += 1
         old_epoch, previous_tick = epoch, tick
         if 'ation de la boite' in raw and (create := _CREATE.search(raw)):
             identity = int(create[1])
             active.pop(identity, None)
-            serial_at_t5.pop(identity, None)
+            on_t5[identity] = _t5_passage(identity, (path, offset, segment), offset + line, tick,
+                                          dict(_observation(name, line, tick, raw), alpha_line=offset + line))
+            if t5_passages is not None and tick is not None:
+                t5_passages.append(on_t5[identity])
         if _T5_CLEAR.pattern in raw or 'InitMachine: demande initialisation de T5' in raw:
-            serial_at_t5.clear()
+            on_t5.clear()
             pending = history = None
         elif 'supp' in raw.lower() and (retired := _T5_DRAIN_ROW.search(raw) or _T5_REMOVED_ID.search(raw)):
-            serial_at_t5.pop(int(retired[1]), None)
+            on_t5.pop(int(retired[1]), None)
+        elif on_t5 and 'ALPHA:T5-LIST-PACK' in raw:
+            for fields in _t5_list_records(raw, minimum_fields=14):
+                if passage := on_t5.get(int(fields[0])):
+                    _read_t5_card(passage, fields)
+                    pair = passage['product'], passage['serial']
+                    if passage['reading'] is None and passage['proof'] and all(pair):
+                        # Lue deux fois avant T5, la boîte n'a plus de lecture caméra : sa fiche fait foi.
+                        reading = camera.pop(pair, None)
+                        if reading is None:
+                            reading = dict(key=(path, offset, segment, pair), tick=passage['tick'], proof=passage['proof'])
+                            if replay_reads is not None:
+                                replay_reads.append(reading)
+                        reading['id_alpha'] = passage['id_alpha']
+                        passage['reading'] = reading
         if 'T5-DEL-PACK' in raw and (pick := _PICK.search(raw)):
             identity = int(pick[2])
-            reading = serial_at_t5.pop(identity, None)
+            passage = on_t5.pop(identity, None)
+            reading = passage['reading'] if passage else None
             row = {'channel': channel, 'id_alpha': identity, 'transaction': pick[1].upper(),
                    'line': offset + line, 'source_line': line, 'file': name, 'tick': tick,
-                   'time': _clock(tick), 'reading': reading,
+                   'time': _clock(tick), 'reading': reading, 'passage': passage,
                    'source': path, 'epoch': epoch, 'proof_text': _excerpt(raw)}
+            if passage:
+                passage['pick_line'] = row['line']
             if reading:
                 reading['pick_line'] = row['line']
             picks.append(row)
@@ -155,6 +196,11 @@ def _alpha_source(source, *, replay_reads=None):
             identity, cip = int(measurement[1]), measurement[2]
             values = tuple(map(int, measurement.groups()[2:]))
             pending = None
+            passage = on_t5.get(identity)
+            if passage is None:
+                passage = on_t5[identity] = _t5_passage(identity, (path, offset, segment), offset + line, tick, None)
+            passage['product'] = cip.upper() if _product_reference(cip) else ''
+            passage['size'] = sorted(values[:3]) if min(values[:3]) > 0 else None
             if min(values) > 0 and _product_reference(cip):
                 pending = {'id': identity, 'cip': cip, 'line': line, 'tick': tick, 'raw': raw,
                            'delta': tuple(values[i] - values[i + 3] for i in range(3))}
@@ -162,9 +208,10 @@ def _alpha_source(source, *, replay_reads=None):
             if history and line - history[0] <= 8 and cip == history[1][0]:
                 pair = history[1]
                 reading = camera.pop(pair, None)
-                if reading and tick is not None and 0 <= tick - reading['tick'] <= 3000:
+                # La boîte peut attendre longtemps devant T5 ; la dernière lecture de sa série reste la sienne.
+                if reading and tick is not None and tick >= reading['tick']:
                     reading['id_alpha'] = identity
-                    serial_at_t5[identity] = reading
+                    passage['reading'] = reading
         if pending is None or line - pending['line'] > 19:
             continue
         if 'aimante les dimensions' in raw:
@@ -678,8 +725,66 @@ def _repass_step(pick, reading):
                 alpha_proof=alpha_proof, proof=outcome.get('proof', []))
 
 
-def _repass_chains(picks, readings, returned_count):
-    """Suit les relectures univoques après un dépôt en zone de retour Alpha."""
+def _same_measures(first, second):
+    """Mêmes dimensions, poids, produit et lot, aux écarts de mesure près ; une information absente n'oppose rien."""
+    if any(abs(a - b) > _SIZE_TOLERANCE for a, b in zip(first['size'], second['size'])):
+        return False
+    if first['weight'] and second['weight'] and abs(first['weight'] - second['weight']) > _WEIGHT_TOLERANCE:
+        return False
+    if any(first[key] and second[key] and first[key] != second[key] for key in ('product', 'lot', 'serial')):
+        return False
+    # Le lot vient du même code que la série : lu sur les deux boîtes, il donne aussi leur série ou son absence.
+    return not (first['lot'] and second['lot']) or first['serial'] == second['serial']
+
+
+def _measured_returns(deposits, passages, taken):
+    """Cherche le retour des boîtes sans suite par numéro de série ; à défaut, dit pourquoi il manque."""
+    arrivals, last, seen = defaultdict(list), {}, set()
+    for passage in passages:
+        place, serial = passage['place'], passage['serial']
+        last[place] = passage['tick']
+        # Une série déjà vue désigne une autre boîte, suivie de son côté.
+        known = serial and (place, serial) in seen
+        if serial:
+            seen.add((place, serial))
+        if passage['size'] and not known and id(passage['reading']) not in taken:
+            arrivals[place].append(passage)
+    candidates, claims = {}, Counter()
+    for pick in deposits:
+        passage = pick['passage']
+        if passage and passage['size']:
+            rows = arrivals[passage['place']]
+            start = bisect_left(rows, passage['deposit'] + _REPASS_SHORTEST, key=itemgetter('tick'))
+            stop = bisect_right(rows, passage['deposit'] + _REPASS_WINDOW, key=itemgetter('tick'))
+            # Une boîte lue par la caméra avant le dépôt était déjà dans l'Alpha : ce n'est pas celle-ci.
+            found = candidates[pick['line']] = [
+                row for row in rows[start:stop] if _same_measures(passage, row)
+                and not (row['reading'] and row['reading']['tick'] <= passage['deposit'])]
+            if found:
+                claims[id(found[0])] += 1
+    links, reasons = {}, {}
+    for pick in deposits:
+        passage, line = pick['passage'], pick['line']
+        end = last.get(passage['place']) if passage else None
+        if found := candidates.get(line):
+            # Une même boîte peut revenir plusieurs fois, si chaque passage finit lui aussi en zone de retour.
+            single = all(before['deposit'] is not None and before['deposit'] < after['tick']
+                         for before, after in zip(found, found[1:]))
+            if single and claims[id(found[0])] == 1:
+                links[line] = found[0]
+            else:
+                reasons[line] = 'similar'
+        elif end is not None and end < passage['deposit'] + _REPASS_WINDOW:
+            reasons[line] = 'ended'
+        elif pick['reading'] or passage and passage['serial']:
+            reasons[line] = 'serial_unseen'
+        elif line in candidates and end is not None:
+            reasons[line] = 'not_seen'
+    return links, reasons
+
+
+def _repass_chains(picks, readings, passages, returned_count):
+    """Suit chaque boîte après un dépôt en zone de retour Alpha, par sa série puis par ses mesures."""
     by_serial, candidates = defaultdict(list), defaultdict(list)
     by_line = {pick['line']: pick for pick in picks}
     for reading in readings:
@@ -696,31 +801,48 @@ def _repass_chains(picks, readings, returned_count):
             continue
         reading = rows[position]
         line = reading['proof']['alpha_line']
-        if (reading['tick'] - after > _REPASS_WINDOW or line <= pick['line']
-                or reading['id_alpha'] == pick['id_alpha']
+        if (line <= pick['line'] or reading['id_alpha'] == pick['id_alpha']
                 or (position + 1 < len(rows) and rows[position + 1]['tick'] == reading['tick'])):
             continue
         candidates[line].append((pick['line'], reading))
 
     # Une relecture ne peut prolonger simultanément deux retours.
     successors = dict(matches[0] for matches in candidates.values() if len(matches) == 1)
+    certain = len(successors)
+    deposits = []
+    for pick in picks:
+        if pick['category'] == 'returned' and pick['outcome']['at'] is not None:
+            if pick['passage']:
+                pick['passage']['deposit'] = pick['outcome']['at']
+            if pick['line'] not in successors:
+                deposits.append(pick)
+    probable, reasons = _measured_returns(deposits, passages, {id(reading) for reading in successors.values()})
+    successors.update(probable)
     incoming = {reading.get('pick_line') for reading in successors.values()}
-    stored_chains = 0
+    stored_chains = stored_probable = 0
     chains = []
     for line in successors.keys() - incoming:
         first = by_line[line]
         steps = [_repass_step(first, first['reading'])]
+        measured = False
         while reading := successors.get(line):
+            step = _repass_step(by_line.get(reading.get('pick_line')), reading)
+            if line in probable:
+                step['probable'] = measured = True
             line = reading.get('pick_line')
-            steps.append(_repass_step(by_line.get(line), reading))
-        stored_chains += steps[-1]['category'] == 'stored'
+            steps.append(step)
+        if steps[-1]['category'] == 'stored':
+            stored_probable += measured
+            stored_chains += not measured
         chains.append(dict(steps=steps))
     chains.sort(key=lambda chain: chain['steps'][-1]['alpha_proof'][-1]['alpha_line'], reverse=True)
 
     unknown = [pick for pick in reversed(picks) if pick['category'] == 'returned' and pick['line'] not in successors]
-    return dict(linked_returns=len(successors), stored_chains=stored_chains,
+    return dict(linked_returns=certain, probable_returns=len(probable), stored_chains=stored_chains,
+                probable_stored_chains=stored_probable,
                 unknown_returns=returned_count - len(successors), chains=chains[:_PROOF_LIMIT],
-                unknown_examples=[_repass_step(pick, pick['reading']) for pick in unknown[:_PROOF_LIMIT]]), successors
+                unknown_examples=[_repass_step(pick, pick['reading']) for pick in unknown[:_PROOF_LIMIT]]
+                ), successors, probable, reasons
 
 
 def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True, reading=None):
@@ -737,7 +859,7 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True, rea
     if reading is not None:
         # Les auxiliaires avancent pendant la lecture de la trace Alpha.
         reading.start(named)
-    picks, measurements, limits, decisions, readings = [], [], [], [], []
+    picks, measurements, limits, decisions, readings, passages = [], [], [], [], [], []
     pick_sources = []
     issues = []
     for source in sources:
@@ -748,8 +870,8 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True, rea
             if source.get('source_stat', before) != before:
                 issues.append(f'Source Alpha modifiée depuis le chargement : {name}')
                 continue
-            source_reads = []
-            rows, observed, gabarit = _alpha_source(source, replay_reads=source_reads)
+            source_reads, source_passages = [], []
+            rows, observed, gabarit = _alpha_source(source, replay_reads=source_reads, t5_passages=source_passages)
             if _source_stat(path) != before:
                 issues.append(f'Source Alpha modifiée pendant la lecture : {name}')
                 continue
@@ -760,6 +882,7 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True, rea
         measurements.extend(observed)
         limits.extend(gabarit)
         readings.extend(source_reads)
+        passages.extend(source_passages)
         pick_sources.append({'filepath': str(path.resolve()), 'line_offset': source.get('line_offset', 0),
                              'source_stat': before,
                              'lines': [(row['source_line'], row['id_alpha']) for row in rows]})
@@ -830,7 +953,7 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True, rea
             remeasure_count += int(proof['remesured'])
             plateau_count += int(proof['plateau'])
             remesure_alone += int(proof['remesured'] and not proof['plateau'])
-    repasses, successors = _repass_chains(picks, readings, counts['returned'])
+    repasses, successors, probable, reasons = _repass_chains(picks, readings, passages, counts['returned'])
     picks_by_line = {pick['line']: pick for pick in picks}
     unknown_followups = {}
     destination_breakdowns = {}
@@ -859,12 +982,16 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True, rea
             if category == 'returned':
                 reading = successors.get(alpha['line'])
                 later = picks_by_line.get(reading.get('pick_line')) if reading else None
-                sample['after_return'] = later['category'] if later else 'read' if reading else 'unlinked'
+                sample['after_return'] = (later['category'] if later else 'read' if reading else
+                                          reasons.get(alpha['line'], 'unlinked'))
                 if later:
                     sample['repass'] = {key: later[key] for key in ('id_alpha', 'time', 'line')}
                 elif reading:
                     sample['repass'] = dict(id_alpha=reading['id_alpha'], time=reading['proof']['time'],
                                             line=reading['proof']['alpha_line'])
+                if alpha['line'] in probable:
+                    sample['after_probable'] = True
+                    sample['repass']['measures'] = [[*row['size'], row['weight']] for row in (alpha['passage'], reading)]
         if category == 'unknown':
             if action:
                 sample['next_action'] = action
