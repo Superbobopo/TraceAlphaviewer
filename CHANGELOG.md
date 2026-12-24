@@ -1,5 +1,13 @@
 # Journal des interventions
 
+## 2026-12-24 — Suivi Oméga plus lisible
+
+Le volet ouvert depuis l’anneau « Prise par Oméga » est refait. Il empilait des cadres sans dire de quelle boîte il s’agissait et affichait dix prises sous un compteur de 76 sans le signaler. L’anneau est inchangé.
+
+Chaque destination s’ouvre sur un titre chiffré, une répartition et un tableau d’une ligne par prise. Rangements : étagère ou goulotte, et emplacement. Zone de retour Alpha : motif relevé par l’Alpha, produit, dimensions et suite de la boîte. Destination à vérifier : dernière action connue. Un clic sur la répartition filtre la liste. Une ligne s’ouvre sur le déroulé en clair, avec les lignes brutes et leurs numéros. « Parcours après retour » rejoint le détail de la boîte concernée. « Autres rangements confirmés » devient « Goulottes, ajout au stock », aussi dans le PDF, ces rangements venant tous de l’ajout en goulotte. Les calculs et les effectifs sont inchangés.
+
+Contrôles réussis : `validate_omega_analysis` (32 tests), `validate_report_browser` (21), `validate_health_radar` (15), `validate_robot_box_counts` (13) et `validate_cb1_scenarios` (10), `node --check` et `npm run build`. Anneau comparé avant et après sur deux rapports réels : HTML et image identiques. Volet relu hors écran sur trois rapports réels, de 390 à 1 900 px. Inclus dans l’EXE 2026.12.24.1322.
+
 ## 2026-12-23 — Boîtes en boucle et refus de dimensions
 
 Nouvelle alerte « Boîtes qui tournent en boucle » : la même boîte, reconnue à son numéro de série, repasse au moins cinq fois sur T5. Le rapport donne le produit, le nombre de passages, le motif, le numéro de série et la part de tous les passages sur T5. Elle devient critique à partir de 50 passages et d’un passage sur dix.

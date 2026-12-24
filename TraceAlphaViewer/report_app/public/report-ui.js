@@ -676,43 +676,62 @@
     const sources=[...outcomes.files,...outcomes.issues];
     return `<details class='omega-sources' data-open='omega-sources' ${open.has('omega-sources')?'open':''}><summary>Fichiers utilisés</summary>${list(sources)}</details>`;
   }
+  // Lecture en clair des lignes connues du journal ; la ligne brute reste affichée dessous.
+  const omegaActions=[
+    [/T5-DEL-PACK@Ok/,'Prise confirmée à l’Alpha'],
+    [/GRIPPER GET\b/,'Prise de la boîte par le gripper'],
+    [/GRIPPER PUTE\b.*\s([A-Z]\d+)\s*$/,found=>`Rangement demandé sur l’étagère ${found[1]}`],
+    [/GRIPPER PUTA\b.*\s([A-Z]\d+)\s*$/,found=>`Rangement demandé en goulotte ${found[1]}`],
+    [/GRIPPER PUTE\b/,'Rangement demandé sur une étagère'],
+    [/GRIPPER PUTA\b/,'Rangement demandé en goulotte'],
+    [/GRIPPER EMPTY/,'Dépôt demandé au gripper'],
+    [/GRIPPER IDENTIFYPACK/,'Identification de la boîte demandée'],
+    [/ajout d.tail boite dans goul\.:\s+([A-Z]\d+)/i,found=>`Ajout au stock de la goulotte ${found[1]}`],
+    [/PacksOnGripper/,'Contenu du gripper avant l’opération'],
+    [/Dim\. lues/,'Dimensions relues au dépôt'],
+    [/(\d+) mm de boite\(s\) vu/,found=>`${found[1]} mm de boîte vus au dépôt`],
+    [/Aucune boite vue/,'Aucune boîte vue au dépôt'],
+    [/zone d.[ée]jection (\d+)/,found=>`Déplacement vers la sortie ${found[1]}`],
+    [/vider tous ces produits.*sortie (\d+)/,found=>`Vidage demandé en sortie ${found[1]}`],
+    [/vide toutes ces boites.*zone de retour/,'Vidage demandé en zone de retour Oméga'],
+    [/demande mesure/,'Remesure de la boîte demandée'],
+    [/dimensions \(lxHxL\) correctes/,'Dimensions conformes à la base'],
+    [/dimensions \(lxHxL\) non conformes/,'Dimensions non conformes'],
+    [/MAJ des dimensions/,'Dimensions de la boîte mises à jour'],
+    [/compteur d.erreur de d[ée]placement/i,'Erreur de déplacement'],
+    [/Tgripper = ([\d,.]+)s\s+rep ?= ?'OK'/,found=>`Commande réussie en ${found[1]} s`],
+    [/rep ?= ?'OK'/,'Commande réussie'],
+    [/rep ?= ?'Err/,'Commande en échec'],
+    [/idCB([12]):/,found=>`Lecture par la caméra CB${found[1]}`],
+  ];
+  function omegaActionText(text) {
+    for(const [pattern,label] of omegaActions){
+      const found=pattern.exec(text||'');
+      if(found)return typeof label==='string'?label:label(found);
+    }
+    return '';
+  }
+  const omegaMoment=(time='')=>{
+    const [day,clock]=time.includes(' ')?time.split(' '):['',time];
+    return {day,clock:clock.split('.')[0]};
+  };
   function omegaProofList(rows,caseTime='') {
     if(!rows?.length)return '<p class="report-note">Extrait indisponible dans ce rapport.</p>';
     const file=rows.every(row=>row.file===rows[0].file)?rows[0].file:'';
-    return `${file?`<p class='omega-proof-file'>${esc(file)}</p>`:''}<ul class='omega-proof-list'>${rows.map(row=>{
+    return `${file?`<p class='omega-proof-file'>${esc(file)}</p>`:''}<ol class='omega-proof-list'>${rows.map(row=>{
       const time=caseTime&&row.time?.slice(0,10)===caseTime.slice(0,10)?row.time.slice(11):row.time;
-      const label=[file?'':row.file,`L.${row.line}`,time].filter(Boolean).join(' · ');
-      return `<li>${row.navigation_id?`<button type='button' class='trace-line' data-source-navigate='${esc(row.navigation_id)}' aria-label='${esc(row.file+' · '+label)}' disabled>${esc(label)}</button>`:`<strong>${esc(label)}</strong>`}${row.text?`<code>${esc(row.text)}</code>`:''}</li>`;
-    }).join('')}</ul>`;
+      const line=[file?'':row.file,`L.${row.line}`].filter(Boolean).join(' · ');
+      const label=row.label||omegaActionText(row.text);
+      return `<li><time>${esc(time)}</time><div>${label?`<strong>${esc(label)}</strong>`:''}${row.text?`<code>${esc(row.text)}</code>`:''}</div>
+        ${row.navigation_id?`<button type='button' class='trace-line' data-source-navigate='${esc(row.navigation_id)}' aria-label='${esc(`Ouvrir ${row.file}, ligne ${row.line}`)}' disabled>${esc(line)}</button>`:`<span>${esc(line)}</span>`}</li>`;
+    }).join('')}</ol>`;
   }
-  function omegaOccurrence(sample,open) {
-    const id=`omega-proof-${sample.line}`;
-    const label=`IdA ${sample.id_alpha}${sample.time?' · '+sample.time:''}`;
-    const summary=[sample.after_return?'Sortie 99':sample.destination,sample.remesured?'Remesure validée':'',sample.plateau?'Quart de tour':''].filter(Boolean).join(' · ');
-    const next=sample.repass;
-    const followup=sample.after_return?[omegaAfterLabels[sample.after_return],next?.id_alpha?'IdA '+next.id_alpha:'',next?.time].filter(Boolean).join(' · '):'';
-    const nextHtml=next?.navigation_id?
-      `<button type="button" class="omega-replay trace-line" data-source-navigate="${esc(next.navigation_id)}" disabled>${esc(followup)}</button>`:
-      `<span class="report-note">${esc(followup)}</span>`;
-    const alpha=sample.alpha_proof||(sample.source_line?[{
-      file:sample.file,line:sample.source_line,time:sample.time,navigation_id:sample.proof_navigation_id||sample.navigation_id,
-    }]:[]);
-    const action=sample.next_action;
-    return `<article class='omega-case'>
-      <button type='button' class='omega-replay trace-line' data-source-navigate='omega-replay:${sample.line}' title='Rejouer depuis deux secondes avant la prise' disabled>${esc(label)}</button>
-      ${followup?nextHtml:''}${baseNote(sample)}
-      <details name='omega-cases' class='report-reason omega-case-proof' data-open='${id}' ${open.has(id)?'open':''}>
-      <summary class='report-disclosure'><strong>Voir les preuves</strong><span>${esc(summary||sample.last_step||'Prise enregistrée.')}</span></summary>
-      <div class='omega-proof-columns'><section><h4>Alpha</h4>${omegaProofList(alpha,sample.time)}</section>
-      <section><h4>Oméga</h4>${omegaProofList(sample.proof,sample.time)}
-      ${action?`<h4 class='omega-next-heading'>${action.attributed?'Action suivante attribuée':'Commande suivante observée'}</h4>
-        ${omegaProofList(action.evidence,sample.time)}`:''}</section></div></details></article>`;
-  }
-  const omegaFollowupLabels={PUTE:'PUTE',PUTA:'PUTA',EMPTY:'EMPTY',movement_error:'Erreur de déplacement',
-    other:'Autre action',unattributed:'Suite non attribuable',end_of_trace:'Fin de trace Oméga',
-    PUTE_failed:'Échec PUTE',PUTA_failed:'Échec PUTA'};
+  const omegaFollowupLabels={PUTE:'Rangement sur étagère demandé (PUTE)',PUTA:'Rangement en goulotte demandé (PUTA)',
+    EMPTY:'Vidage demandé (EMPTY)',movement_error:'Erreur de déplacement',
+    other:'Autre action',unattributed:'Suite non attribuable à cette boîte',end_of_trace:'Fin de la trace Oméga',
+    PUTE_failed:'Échec PUTE sur étagère',PUTA_failed:'Échec PUTA en goulotte'};
   const omegaBreakdownLabels={...omegaFollowupLabels,PUTE:'Étagères du robot',PUTA:'Goulottes de l’automate',
-    stock:'Autres rangements confirmés',EMPTY:'Vidage en zone de retour'};
+    stock:'Goulottes, ajout au stock',EMPTY:'Vidage en zone de retour'};
   const omegaReturnLabels={
     dimensions:'Dimensions non conformes signalées',measure_failed:'Échec de remesure signalé',
     unreadable:'Code-barres non lu',oversize:'Hors gabarit signalé',turn_error:'Défaut du plateau tournant',
@@ -721,72 +740,181 @@
     no_operation:'Sans remesure ni retournement observé',undetermined:'Motif non déterminé',
     atypical:'Séquence atypique après échec de rangement',
   };
-  const omegaAfterLabels={stored:'Rangement confirmé',returned:'Nouveau retour Alpha',omega_return:'Retour Oméga',
-    ejected:'Sortie client',read:'Relecture sans prise retrouvée',unknown:'Nouvelle prise, destination à vérifier',
-    unmatched:'Nouvelle prise sans suivi Oméga',unlinked:'Suite inconnue'};
-  function omegaReturnFamilies(groups,count,open) {
-    return `<h4 class="omega-example-heading">Scénarios avant le dépôt · ${integer(count)} ${count===1?'retour':'retours'}</h4>
-      <p class="report-note">Les opérations observées ne prouvent pas à elles seules la cause du retour. Les pourcentages portent sur les retours Alpha.</p>`+
-      groups.map(([kind,family])=>{
-        const key='omega-returned-'+kind;
-        const totals={};
-        for(const row of family.examples)totals[row.after_return]=(totals[row.after_return]||0)+1;
-        const after=Object.entries(totals).sort((a,b)=>b[1]-a[1]).map(([code,n])=>omegaAfterLabels[code]+' ('+integer(n)+')').join(' · ');
-        return `<details class="alpha-subgroup" data-open="${esc(key)}" data-alpha-parent="returned" data-alpha-detail="${esc(kind)}" ${open.has(key)?'open':''}>
-          <summary class="report-disclosure"><strong>${esc(omegaReturnLabels[kind]||kind)}</strong><b>${integer(family.count)} · ${number(100*family.count/count)} %</b></summary>
-          <div class="alpha-subgroup-content"><p>Suite immédiate — ${esc(after)}</p><div data-alpha-list></div></div></details>`;
-      }).join('');
+  const omegaAfterLabels={stored:'Rangée ensuite',returned:'Revenue une nouvelle fois',omega_return:'Déposée en retour Oméga',
+    ejected:'Sortie client',read:'Relue, sans nouvelle prise',unknown:'Reprise, destination à vérifier',
+    unmatched:'Reprise, sans suivi Oméga',unlinked:'Pas de suite retrouvée'};
+  const omegaAfterColor=code=>omegaDestinationDetails[code]?.[0]||(code==='read'?'#38739e':'#a6b6c5');
+  const omegaStepLabels={...omegaLabels,stored:'Rangement confirmé',returned:'Dépôt en zone de retour Alpha',
+    omega_return:'Dépôt en zone de retour Oméga',ejected:'Sortie client',read:'Relecture caméra'};
+  const omegaHeadlines={
+    stored:['rangement confirmé','rangements confirmés'],returned:['dépôt en zone de retour Alpha','dépôts en zone de retour Alpha'],
+    omega_return:['dépôt en zone de retour Oméga','dépôts en zone de retour Oméga'],ejected:['sortie client','sorties client'],
+    legacy_deposits:['dépôt à reclasser','dépôts à reclasser'],unknown:['prise à vérifier','prises à vérifier'],
+    unmatched:['prise sans suivi Oméga','prises sans suivi Oméga'],
+  };
+  const omegaPanelTexts={returned:'Le robot a pris la boîte puis l’a déposée à la sortie 99. Une même boîte peut revenir plusieurs fois.',
+    unknown:'Le robot a bien pris la boîte. La trace Oméga ne confirme ensuite ni rangement ni retour.'};
+  const omegaGroupTitles={stored:'Lieu de rangement',returned:'Avant le dépôt',unknown:'Dernière action connue',omega_return:'Avant le dépôt'};
+  const omegaSuffixes=new Map(Object.values(t5Suffixes).map(([suffix,label])=>[suffix,label]));
+  /* Produit, motif et dimensions relevés à la prise. Une prise groupée ne désigne pas la boîte. */
+  function omegaBox(sample) {
+    const load=(sample.proof||[]).find(row=>/GRIPPER GET\b/.test(row.text||''))?.text||'';
+    const [,code='',width,height,length,weight]=/GET 1x .*?Code:(\S*)(?: l:(\d+) h:(\d+) L:(\d+)mm(?: (-?[\d,.]+)g)?)?/.exec(load)||[];
+    const notes=(sample.note||'').split(' · ').filter(Boolean);
+    const base=notes.findIndex(part=>part.startsWith('Base : '));
+    const reason=base<0?'':notes[base].slice(7);
+    const motive=omegaSuffixes.get(/\[(\w+)\]$/.exec(code)?.[1])||(reason?reason[0].toUpperCase()+reason.slice(1):
+      /^ALPHA-/.test(code)?'Produit non identifié':code?'Produit identifié, motif non précisé':'Motif non retrouvé');
+    const lost=/^(Perdue sur T3), origine probable : (.+)$/;
+    const remarks=base<0?notes:notes.slice(0,base), origin=remarks.map(part=>lost.exec(part)).find(Boolean);
+    const [,product,reference='']=/^(.*?)(?:\s+(\d{13}))?$/.exec((base<0?'':notes.slice(base+1).join(' · '))||origin?.[2]||'');
+    return {motive,product,reference:[reference,origin?'origine probable, perdue sur T3':''].filter(Boolean).join(' · '),
+      remarks:remarks.filter(part=>!lost.test(part)),size:length?`${length} × ${width} × ${height} mm`:'',weight:weight?`${weight} g`:''};
   }
   function omegaGroups(outcomes,key) {
     const groups=key==='unknown'?outcomes.unknown_followups:outcomes.destination_breakdowns?.[key];
     return Object.entries(groups||{}).sort((a,b)=>b[1].count-a[1].count);
   }
-  function omegaGroupsHtml(groups,category,open) {
-    const labels=category==='unknown'?omegaFollowupLabels:omegaBreakdownLabels;
-    return groups.map(([kind,family])=>{
-      const key=`omega-${category==='unknown'?'followup':category}-${kind}`;
-      return `<details class='report-reason' data-open='${esc(key)}' ${open.has(key)?'open':''}>
-        <summary class='report-disclosure'><strong>${esc(labels[kind]||kind)}</strong><b>${integer(family.count)}</b></summary>
-        <div class='report-reason-content'><div class='omega-example-list'>${family.examples.map(sample=>omegaOccurrence(sample,open)).join('')}</div></div></details>`;
-    }).join('');
+  /* « Autre action » nomme l’action si tous les extraits montrent la même. */
+  function omegaOtherLabel(family) {
+    const seen=new Set(family.examples.map(sample=>omegaActionText(sample.next_action?.evidence?.[0]?.text)));
+    const [text]=seen;
+    return seen.size!==1||!text?omegaFollowupLabels.other:family.examples.length===family.count?text:
+      `${omegaFollowupLabels.other}, par exemple : ${text[0].toLowerCase()+text.slice(1)}`;
   }
-  const omegaStepLabels={...omegaLabels,stored:'Rangement confirmé',returned:'Dépôt en zone de retour Alpha',read:'Relecture caméra'};
-  function omegaTrajectoryHtml(steps,key,open) {
-    const first=steps[0], last=steps.at(-1);
-    return `<details class='report-reason omega-trajectory' data-open='${esc(key)}' ${open.has(key)?'open':''}>
-      <summary class='report-disclosure'><strong>${esc(first.id_alpha?`IdA ${first.id_alpha}`:'Passage Alpha')}${first.time?` · ${esc(first.time)}`:''}</strong><span>${esc(omegaStepLabels[last.category]||'Suite à vérifier')}</span></summary>
-      <ol class='omega-repass-steps'>${steps.map(step=>`<li><strong>${esc(omegaStepLabels[step.category]||'Suite à vérifier')}</strong><span>${esc([step.id_alpha?`IdA ${step.id_alpha}`:'',step.time].filter(Boolean).join(' · '))}</span>
-        ${omegaProofList([...(step.alpha_proof||[]),...(step.proof||[])],step.time)}</li>`).join('')}</ol></details>`;
+  const omegaGroupLabel=(key,kind,family)=>key==='unknown'&&kind==='other'&&family?omegaOtherLabel(family):(key==='unknown'?omegaFollowupLabels:key==='returned'?omegaReturnLabels:omegaBreakdownLabels)[kind]||kind;
+  function omegaLastAction(sample,kind) {
+    const action=sample.next_action, seen=omegaActionText(action?.evidence?.[0]?.text);
+    if(action?.kind==='other'&&seen)return [seen,'Aucun dépôt confirmé ensuite'];
+    const step=sample.last_step==='Prise acquittée par le gripper.'?'':sample.last_step;
+    return [kind?omegaFollowupLabels[kind]||kind:step||'Prise enregistrée',
+      action&&!action.attributed&&seen?`Commande voisine : ${seen}`:kind?step:''];
   }
-  function omegaReturnsHtml(repasses,open) {
-    const key='omega-return-unknown';
-    return `<div class='omega-return-detail'>
-      ${repasses.chains.length?`<p class='report-note'><strong>${integer(repasses.stored_chains)}</strong> ${repasses.stored_chains===1?'parcours rangé après retour':'parcours rangés après retour'}</p>
-        ${repasses.chains.map((chain,i)=>omegaTrajectoryHtml(chain.steps,`omega-chain-${i}`,open)).join('')}`:''}
-      ${repasses.unknown_returns?`<details class='report-reason' data-open='${key}' ${open.has(key)?'open':''}>
-        <summary class='report-disclosure'><strong>Suite après retour inconnue</strong><b>${integer(repasses.unknown_returns)}</b></summary>
-        <div class='report-reason-content'>${repasses.unknown_examples.map((step,i)=>omegaTrajectoryHtml([step],`omega-return-${i}`,open)).join('')}</div></details>`:''}
-    </div>`;
+  const omegaCell=(main,detail='')=>main?`${esc(main)}${detail?`<small>${esc(detail)}</small>`:''}`:detail?`<small>${esc(detail)}</small>`:'';
+  function omegaAfterCell(sample) {
+    if(!sample.after_return)return '';
+    const next=sample.repass;
+    const label=[next?.id_alpha?`IdA ${next.id_alpha}`:'',next?.time?`à ${omegaMoment(next.time).clock}`:''].filter(Boolean).join(' ');
+    return `<span class='omega-after' style='--segment:${omegaAfterColor(sample.after_return)}'>${esc(omegaAfterLabels[sample.after_return]||'Suite à vérifier')}</span>
+      ${label?next.navigation_id?`<button type='button' class='trace-line' data-source-navigate='${esc(next.navigation_id)}' title='Afficher cette suite dans le viewer' disabled>${esc(label)}</button>`:`<small>${esc(label)}</small>`:''}`;
   }
-  function omegaPickDistributionHtml(outcomes,sections,active,open,refused={}) {
+  /* Colonnes utiles à chaque destination. Celles qui restent vides sont retirées. */
+  function omegaColumns(key,rows,kinds) {
+    const place=sample=>({PUTE:'Étagère ',PUTA:'Goulotte ',stock:'Goulotte '}[kinds.get(sample.line)]||'')+(sample.destination||'');
+    const remarks=sample=>[...omegaBox(sample).remarks,sample.remesured?'Remesure validée':'',sample.plateau?'Quart de tour':''].filter(Boolean).join(' · ');
+    const specific={
+      stored:[['Rangée en','1fr',sample=>omegaCell(place(sample))]],
+      returned:[['Motif relevé par l’Alpha','1.3fr',sample=>omegaCell(omegaBox(sample).motive)],['Produit','1.6fr',sample=>omegaCell(omegaBox(sample).product,omegaBox(sample).reference)]],
+      unknown:[['Dernière action connue','1.7fr',sample=>omegaCell(...omegaLastAction(sample,kinds.get(sample.line)))]],
+      omega_return:[['Avant le dépôt','1.3fr',sample=>omegaCell(new Set(kinds.values()).size>1&&kinds.has(sample.line)?omegaGroupLabel(key,kinds.get(sample.line)):'')]],
+      ejected:[['Sortie','1fr',sample=>omegaCell(sample.destination)]],
+      legacy_deposits:[['Déposée en','1fr',sample=>omegaCell(sample.destination)]],
+    }[key]||[];
+    return [...specific,
+      ['Dimensions L × l × h','1.2fr',sample=>{const {size,weight}=omegaBox(sample);return size?`${size}${weight?` <em>${esc(weight)}</em>`:''}`:'';}],
+      ['Suite','1.3fr',omegaAfterCell],
+      ['Remarque','1.2fr',sample=>omegaCell(remarks(sample))],
+    ].filter(([, ,cell])=>rows.some(cell));
+  }
+  function omegaCaseHtml(sample,columns,open) {
+    const id=`omega-proof-${sample.line}`;
+    return `<details name='omega-cases' class='omega-case' data-open='${id}' data-omega-case='${sample.line}' ${open.has(id)?'open':''}>
+      <summary title='Voir le déroulé et les preuves'><time>${esc(omegaMoment(sample.time).clock||'—')}</time>
+        <span><button type='button' class='omega-replay' data-source-navigate='omega-replay:${sample.line}' title='Rejouer dans le viewer, deux secondes avant la prise' disabled>IdA ${esc(sample.id_alpha)}</button></span>
+        ${columns.map(([title,,cell])=>`<span data-label='${esc(title)}'>${cell(sample)||'<i>—</i>'}</span>`).join('')}</summary>
+      <div class='omega-case-body'></div></details>`;
+  }
+  function omegaCaseBody(sample,chain) {
+    const alpha=sample.alpha_proof||(sample.source_line?[{
+      file:sample.file,line:sample.source_line,time:sample.time,label:'Prise enregistrée',navigation_id:sample.proof_navigation_id||sample.navigation_id,
+    }]:[]);
+    const action=sample.next_action;
+    const heading=action?.kind==='end_of_trace'?'Dernière ligne avant la fin de la trace':
+      action?.attributed?'Action suivante attribuée':'Commande suivante observée';
+    return `<div class='omega-proof-columns'><section><h4>Déroulé dans Oméga</h4>${sample.proof?.length?omegaProofList(sample.proof,sample.time):'<p class="report-note">Aucune ligne Oméga rapprochée de cette prise.</p>'}
+      ${action?`<h4 class='omega-next-heading'>${heading}</h4>${omegaProofList(action.evidence,sample.time)}`:''}</section>
+      <section><h4>Côté Alpha</h4>${omegaProofList(alpha,sample.time)}</section></div>${chain?omegaChainHtml(chain):''}`;
+  }
+  function omegaChainHtml(steps) {
+    return `<section class='omega-chain'><h4>Parcours de cette boîte · ${integer(steps.length)} étapes</h4>
+      <p class='report-note'>Boîte suivie par son code produit et son numéro de série.</p>
+      <ol>${steps.map(step=>{
+        const {day,clock}=omegaMoment(step.time);
+        const detail=[step.category==='stored'?step.destination:'',step.id_alpha?`IdA ${step.id_alpha}`:''].filter(Boolean).join(' · ');
+        return `<li style='--segment:${omegaAfterColor(step.category)}'><details><summary><time title='${esc(day)}'>${esc(clock)}</time><strong>${esc(omegaStepLabels[step.category]||'Suite à vérifier')}</strong><span>${esc(detail)}</span></summary>
+          ${omegaProofList([...(step.alpha_proof||[]),...(step.proof||[])],step.time)}</details></li>`;
+      }).join('')}</ol></section>`;
+  }
+  /* Parcours retrouvés, indexés par la ligne Alpha de chacune de leurs prises. */
+  function omegaChains(outcomes) {
+    const chains=new Map();
+    for(const {steps} of outcomes?.repasses?.chains||[])
+      for(const step of steps)for(const proof of step.alpha_proof||[])chains.set(proof.line,steps);
+    return chains;
+  }
+  function omegaSamples(outcomes) {
+    const groups=[...Object.values(outcomes?.destination_breakdowns||{}),outcomes?.unknown_followups||{}];
+    return new Map([...Object.values(outcomes?.examples||{}),...groups.flatMap(kinds=>Object.values(kinds).map(family=>family.examples))]
+      .flat().map(sample=>[sample.line,sample]));
+  }
+  function omegaFactsHtml(title,by,rows,total,filter) {
+    return `<section class='omega-facts'><h4>${esc(title)}</h4>${rows.map(([value,label,count,color])=>
+      `<button type='button' data-omega-by='${by}' data-omega-value='${esc(value)}' aria-pressed='${filter?.by===by&&filter.value===value}'>
+        <span>${esc(label)}</span><b>${integer(count)}</b><small>${number(100*count/total)} %</small>
+        <i style='--part:${100*count/total}%${color?`;--segment:${color}`:''}' aria-hidden='true'></i></button>`).join('')}</section>`;
+  }
+  const omegaTally=(rows,value,label)=>{
+    const totals=new Map();
+    for(const row of rows)totals.set(value(row),(totals.get(value(row))||0)+1);
+    return [...totals].sort((a,b)=>b[1]-a[1]).map(([code,count])=>[code,label(code),count,label===omegaAfterText?omegaAfterColor(code):'']);
+  };
+  const omegaAfterText=code=>omegaAfterLabels[code]||'Suite à vérifier';
+  function omegaPickDistributionHtml(outcomes,sections,active,open,refused={},filter=null,page=0) {
     const {key,count,label,description}=active;
-    const examples=outcomes.examples?.[key==='legacy_deposits'?'ejected':key]||[];
     const groups=omegaGroups(outcomes,key);
-    const repasses=outcomes.repasses;
-    const repassKey='omega-repasses';
+    const kinds=new Map(groups.flatMap(([kind,family])=>family.examples.map(sample=>[sample.line,kind])));
+    const complete=groups.length>0&&groups.every(([,family])=>family.examples.length===family.count);
+    const all=complete?groups.flatMap(([,family])=>family.examples).sort((a,b)=>b.line-a.line):
+      outcomes.examples?.[key==='legacy_deposits'?'ejected':key]||[];
+    const motive=sample=>omegaBox(sample).motive;
+    const facts=[];
+    if(key==='returned'&&complete){
+      facts.push(omegaFactsHtml('Motif relevé par l’Alpha','motive',omegaTally(all,motive,code=>code),count,filter));
+      facts.push(omegaFactsHtml('Que devient la boîte ensuite ?','after',omegaTally(all,sample=>sample.after_return,omegaAfterText),count,filter));
+    }
+    if(groups.length>1)facts.push(omegaFactsHtml(omegaGroupTitles[key]||'Répartition','kind',
+      groups.map(([kind,family])=>[kind,omegaGroupLabel(key,kind,family),family.count]),count,filter));
+    const family=filter?.by==='kind'?groups.find(([kind])=>kind===filter.value)?.[1]:null;
+    const rows=family?family.examples:!filter?all:
+      all.filter(sample=>(filter.by==='motive'?motive(sample):sample.after_return)===filter.value);
+    const total=family?family.count:filter?rows.length:count;
+    const filterLabel=!filter?'':filter.by==='kind'?omegaGroupLabel(key,filter.value,family):filter.by==='after'?omegaAfterText(filter.value):filter.value;
+    const columns=omegaColumns(key,rows,kinds);
+    const template=['76px','108px',...(columns.length?columns:[['','1fr']]).map(([,width])=>`minmax(0,${width})`),'12px'].join(' ');
+    let day='';
     const segments=sections.filter(section=>section.count>0).map(section=>
       `<span style='--part:${100*section.count/outcomes.picks}%;--segment:${section.color}' class='${section===active?'is-selected':''}'></span>`).join('');
+    const headline=omegaHeadlines[key][count===1?0:1];
+    const listing=rows.length?`<section class='omega-list' aria-label='Liste des prises'>
+        <header><h4>${esc(filterLabel||(rows.length<total?'Prises les plus récentes':'Toutes les prises'))} <span>${rows.length<total?`${integer(rows.length)} affichées sur ${integer(total)}`:integer(total)}</span></h4>
+          ${filter?"<button type='button' class='small' data-omega-clear>Tout afficher</button>":''}</header>
+        ${occurrencePage(rows,page,shown=>`<div class='omega-table' style='--omega-columns:${template}'>
+          <div class='omega-columns' aria-hidden='true'><span>Heure</span><span>Boîte</span>${columns.map(([title])=>`<span>${esc(title)}</span>`).join('')}</div>
+          ${shown.map(sample=>{
+            const current=omegaMoment(sample.time).day, heading=current&&current!==day?`<p class='omega-day'>${esc(current)}</p>`:'';
+            day=current||day;
+            return heading+omegaCaseHtml(sample,columns,open);
+          }).join('')}</div>`)}</section>`:count?'<p>Extraits indisponibles dans ce rapport.</p>':'';
     return `<div class='pick-distribution-strip omega-distribution-strip' aria-hidden='true'>${segments}</div>
       <section class='pick-distribution-detail' aria-label='${esc(label)}'>
-        <header><h3>${esc(label)}</h3><b>${number(100*count/outcomes.picks)} % des prises</b></header>
-        <p>${esc(description)}</p>
+        <header><h3>${integer(count)} ${headline}</h3><b>${number(100*count/outcomes.picks)} % des prises</b></header>
+        <p>${esc(omegaPanelTexts[key]||description)}</p>
         ${refused[key]?`<p class='report-note host-refused'>${esc(key==='stored'?hostStoredText(refused[key]):hostUnknownText(refused[key]))}</p>`:''}
         ${key==='unknown'&&count&&!groups.length?"<p class='report-note'>Régénérez le rapport avec les traces Oméga pour voir les actions suivantes.</p>":''}
-        ${key==='returned'&&count?(groups.length?omegaReturnFamilies(groups,count,open):'<p class="report-note">Régénérez le rapport avec les traces Oméga pour consulter tous les retours par scénario.</p>'):''}
-        ${key==='returned'&&(repasses?.chains?.length||repasses?.unknown_returns)?`<details class='report-reason' data-open='${repassKey}' ${open.has(repassKey)?'open':''}>
-          <summary class='report-disclosure'><strong>Parcours après retour</strong></summary>${omegaReturnsHtml(repasses,open)}</details>`:''}
-        ${groups.length?(key==='returned'?'':omegaGroupsHtml(groups,key,open)):examples.length?`<h4 class='omega-example-heading'>${examples.length<count?`Dernières prises · ${integer(examples.length)} sur ${integer(count)}`:'Prises dans les traces'}</h4>
-          <div class='omega-example-list'>${examples.map(sample=>omegaOccurrence(sample,open)).join('')}</div>`:count?'<p>Extraits indisponibles dans ce rapport.</p>':''}</section>`;
+        ${key==='returned'&&count&&!groups.length?"<p class='report-note'>Régénérez le rapport avec les traces Oméga pour consulter tous les retours par scénario.</p>":''}
+        ${key!=='stored'&&groups.length===1&&groups[0][0]!=='EMPTY'?`<p class='report-note'>${esc(omegaGroupTitles[key]||'Répartition')} : <strong>${esc(omegaGroupLabel(key,...groups[0]).replace(/^./,letter=>letter.toLowerCase()))}</strong>${count>1?' pour toutes ces prises':''}.</p>`:''}
+        <div class='omega-detail ${facts.length?'has-facts':''}'>${facts.length?`<div class='omega-facts-list'>${facts.join('')}
+          <p class='report-note'>Cliquez sur une ligne pour filtrer la liste.${key==='returned'?' La suite est établie quand la même boîte est reconnue à son numéro de série dans les 30 minutes.':''}</p></div>`:''}${listing}</div></section>`;
   }
   function omegaTrackingHtml(outcomes,open) {
     return `<section class='section robot-picks omega-tracking' id='bilan-prises-robot' tabindex='-1' aria-labelledby='robot-picks-title'>
@@ -1030,6 +1158,9 @@
     state.measurementSelection=null;
     state.healthAxis=null;
     state.connectionChecked=false;
+    state.omegaFilters={};
+    state.omegaPages={};
+    const omegaChain=omegaChains(outcomes), omegaSample=omegaSamples(outcomes);
     state.orientations={probable:{page:0,barcode:''},uncertain:{page:0,barcode:''}};
     for(const category of data.orientation_categories||[])state.orientations[category.id]={page:0,barcode:''};
     state.measurementExamples=new Map((data.measurement_examples || []).map(sample=>[sample.id,sample]));
@@ -1044,7 +1175,7 @@
         if(detail.open)state.open.add(detail.dataset.open);
         else state.open.delete(detail.dataset.open);
       });
-      const sections=pickSections.filter(({key})=>pickView==='full'||(pickView==='confirmed'?key!=='without':key===pickView));
+      const sections=pickSections.filter(({key,count})=>outcomes?count>0||key===pickSection:pickView==='full'||(pickView==='confirmed'?key!=='without':key===pickView));
       const active=sections.find(section=>section.key===pickSection)||sections[0];
       if(!active)return;
       pickSection=active.key;
@@ -1053,9 +1184,11 @@
       surface.dataset.tone=active.key;
       if(outcomes)surface.style.setProperty('--bar',active.color);
       surface.innerHTML=`<div class='pick-distribution-sections' role='group' aria-label='${outcomes?'Destinations des prises':'Issues des passages'}'>${choices}</div>
-        ${outcomes?omegaPickDistributionHtml(outcomes,pickSections,active,state.open,data.host_refused?.destinations):
+        ${outcomes?omegaPickDistributionHtml(outcomes,pickSections,active,state.open,data.host_refused?.destinations,
+          state.omegaFilters[active.key],state.omegaPages[active.key]):
           alphaPickDistributionHtml(active,pickReasons[active.key],state.open,cameraScenariosHtml(cameraScenarios,state.open))}`;
       surface.querySelectorAll('details[data-alpha-detail][open]').forEach(detail=>showAlphaPage(detail,state.pages[detail.dataset.open]||0));
+      surface.querySelectorAll('.omega-case[open]').forEach(showOmegaCase);
       surface.querySelectorAll('[data-source-navigate]').forEach(button=>button.disabled=!state.connected||button.hasAttribute('data-missing-source'));
     }
     function showPickBilan(view,navigate=false) {
@@ -1066,6 +1199,7 @@
       bilan.dataset.pickView=pickView||'';
       root.querySelector('[data-pick-open]')?.setAttribute('aria-expanded',String(Boolean(pickView)));
       if(!pickView)return;
+      if(navigate){state.omegaFilters={};state.omegaPages={};}
       if(navigate)pickSection=pickView==='full'?(outcomes?'stored':'withdrawn'):pickView==='confirmed'?'qualified':pickView;
       renderPickDistribution(bilan);
       if(!navigate)return;
@@ -1196,22 +1330,23 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
     function showAlphaPage(detail,page) {
       const list=detail.querySelector(':scope > .alpha-subgroup-content > [data-alpha-list]');
       if(!list)return;
-      if(detail.dataset.alphaParent==='returned'){
-        const family=outcomes.destination_breakdowns.returned[detail.dataset.alphaDetail];
-        list.innerHTML=occurrencePage(family.examples,page,rows=>
-          `<div class="omega-example-list">${rows.map(sample=>omegaOccurrence(sample,state.open)).join('')}</div>`);
-      }else{
-        const metric=detail.dataset.alphaParent==='camera_scenarios'?
-          {details:{camera_scenarios:cameraScenarios}}:
-          detail.closest('.before-pick')?data.before_robot_pick:
-          alphaBreakdown?.withdrawn||data.alpha_qualified_picks||data.alpha_storage_estimate;
-        const group=metric.details[detail.dataset.alphaParent][detail.dataset.alphaDetail];
-        list.innerHTML=alphaOccurrencePage(group,page,detail.dataset.alphaDetail);
-      }
+      const metric=detail.dataset.alphaParent==='camera_scenarios'?
+        {details:{camera_scenarios:cameraScenarios}}:
+        detail.closest('.before-pick')?data.before_robot_pick:
+        alphaBreakdown?.withdrawn||data.alpha_qualified_picks||data.alpha_storage_estimate;
+      const group=metric.details[detail.dataset.alphaParent][detail.dataset.alphaDetail];
+      list.innerHTML=alphaOccurrencePage(group,page,detail.dataset.alphaDetail);
       list.querySelectorAll('[data-source-navigate]').forEach(button=>button.disabled=!state.connected);
+    }
+    function showOmegaCase(detail) {
+      const body=detail.querySelector('.omega-case-body'), line=Number(detail.dataset.omegaCase);
+      if(body.firstChild)return;
+      body.innerHTML=omegaCaseBody(omegaSample.get(line),omegaChain.get(line));
+      body.querySelectorAll('[data-source-navigate]').forEach(button=>button.disabled=!state.connected);
     }
     function openAlphaDetail(event) {
       const detail=event.target;
+      if(detail.open&&detail.hasAttribute('data-omega-case'))showOmegaCase(detail);
       if(detail.open&&detail.hasAttribute('data-alpha-detail')&&!detail.querySelector(':scope > .alpha-subgroup-content > [data-alpha-list]')?.firstChild){
         showAlphaPage(detail,state.pages[detail.dataset.open]||0);
       }
@@ -1292,6 +1427,24 @@ root.innerHTML = `<main class='report ${data.camera?.available?'has-sidebar':''}
         render();
         root.querySelector('.diagnostic-pane > details').open=true;
         root.querySelector('.diagnostic-index [aria-pressed=true]')?.focus({preventScroll:true});
+        return;
+      }
+      if(button.dataset.omegaBy||button.hasAttribute('data-omega-clear')){
+        const {omegaBy:by,omegaValue:value}=button.dataset;
+        state.omegaFilters[pickSection]=by&&button.getAttribute('aria-pressed')!=='true'?{by,value}:null;
+        state.omegaPages[pickSection]=0;
+        const bilan=button.closest('#bilan-prises-robot');
+        renderPickDistribution(bilan);
+        (by?[...bilan.querySelectorAll('[data-omega-by]')].find(item=>item.dataset.omegaBy===by&&item.dataset.omegaValue===value):
+          bilan.querySelector('[data-omega-by]'))?.focus({preventScroll:true});
+        return;
+      }
+      if(button.hasAttribute('data-alpha-page')&&button.closest('.omega-list')){
+        const bilan=button.closest('#bilan-prises-robot');
+        state.omegaPages[pickSection]=Number(button.dataset.alphaPage);
+        renderPickDistribution(bilan);
+        (bilan.querySelector(`.omega-list [data-alpha-direction='${button.dataset.alphaDirection}']:not(:disabled)`)||
+          bilan.querySelector('.omega-list [data-alpha-direction]:not(:disabled)'))?.focus({preventScroll:true});
         return;
       }
       if(button.hasAttribute('data-alpha-page')){
