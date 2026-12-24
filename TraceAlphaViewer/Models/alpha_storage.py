@@ -77,7 +77,7 @@ def _segmented_rows(rows):
     highest_tick = previous_epoch = None
     segment = 0
     for line, raw, tick, epoch in rows:
-        current_tick = _local_tick(raw, tick)
+        current_tick = tick if tick is not None else _local_tick(raw, tick)
         if (epoch != previous_epoch or
                 (highest_tick is not None and current_tick is not None and
                  highest_tick - current_tick > _CLOCK_REWIND_TICKS)):
@@ -128,7 +128,7 @@ def _collect(rows, repeated=None, pick_lines=None):
         if repeated is not None:
             repeated.observe(line, raw, tick, segment, active)
 
-        local_tick = _local_tick(raw, tick)
+        local_tick = tick if tick is not None else _local_tick(raw, tick)
         if (drain_line and drain_tick is not None and local_tick is not None and
                 not _within(drain_tick, local_tick, _DRAIN_SECONDS)):
             drain_line = drain_boxes = None
@@ -304,6 +304,7 @@ def _decision(passage, fallback):
 
 
 def _identification_rows(rows, clocks, reads, attempts=None):
+    previous, state = None, None
     for line, raw, tick, _ in rows:
         if attempts is not None:
             attempts.feed(line, raw, tick)
@@ -311,7 +312,11 @@ def _identification_rows(rows, clocks, reads, attempts=None):
             clocks[line] = tick
             if '-->' in raw and (result := _RESULT.search(raw)) and _product_reference(result[2]):
                 reads[line] = result[2]
-        yield line, raw, SimpleNamespace(timestamp=(_local_tick(raw, tick) or 0) / 10, timestamp_str='')
+        local_tick = tick if tick is not None else _local_tick(raw, tick)
+        if state is None or local_tick != previous:
+            state = SimpleNamespace(timestamp=(local_tick or 0) / 10, timestamp_str='')
+            previous = local_tick
+        yield line, raw, state
 
 
 def _identify_passages(path, attempt_output=None):

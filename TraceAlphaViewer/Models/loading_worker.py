@@ -1,6 +1,7 @@
 """Worker autonome : aucun import de Tk ni de module Views."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import pickle
 import os
@@ -54,6 +55,11 @@ def _run(request, send):
         if not path.is_relative_to(Path(request['session']).resolve()):
             raise ValueError('Rapport hors de la session')
         send('result', str(retain_prepared_report(path, root=request.get('output_dir'))))
+        send('done', {})
+        return
+    if mode == 'omega_reading':
+        from Models.omega_parallel import read_claimed
+        read_claimed(request['items'], request['session'])
         send('done', {})
         return
     if mode == 'diagnostic_family':
@@ -139,18 +145,24 @@ def _run(request, send):
             else:
                 from Models.diagnostic_report import write_diagnostic_report
                 from Models.omega_analysis import analyze_rangements
+                from Models.omega_parallel import OmegaReading
                 output_dir = Path(request['output_dir']) if request.get('output_dir') else None
                 metadata = frames.source_metadata
                 sources = metadata.get('sources') or ([metadata] if metadata.get('filepath') else [])
-                robot_outcomes = (analyze_rangements(sources, request.get('omega_paths', ()),
-                                                    include_alpha_only=False) if sources else None)
                 from Models.alpha_database import find_database, read_database
-                alpha_database = None
-                if database := find_database(sources, metadata.get('identity')):
-                    from Models.worker_process_tree import own_process_tree
-                    # Une annulation arrête aussi le lecteur 32 bits et libère la copie de session.
-                    own_process_tree()
-                    alpha_database = read_database(database, request.get('session'), sources)
+                database = find_database(sources, metadata.get('identity'))
+                with ThreadPoolExecutor(1) as pool:
+                    if database:
+                        from Models.worker_process_tree import own_process_tree
+                        # Une annulation arrête aussi le lecteur 32 bits et libère la copie de session.
+                        own_process_tree()
+                        # Le lecteur Access attend dans un autre processus : Oméga avance pendant ce temps.
+                        reading = pool.submit(read_database, database, request.get('session'), sources)
+                    with OmegaReading(request.get('session'), request.get('resource_policy')) as omega:
+                        robot_outcomes = (analyze_rangements(sources, request.get('omega_paths', ()),
+                                                            include_alpha_only=False, reading=omega)
+                                          if sources else None)
+                    alpha_database = reading.result() if database else None
                 path = write_diagnostic_report(request['incidents'], output_dir=output_dir, frames=frames,
                                                source_name=request.get('source_name', ''), robot_outcomes=robot_outcomes,
                                                alpha_database=alpha_database)

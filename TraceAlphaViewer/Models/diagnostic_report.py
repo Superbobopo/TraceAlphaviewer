@@ -1584,12 +1584,12 @@ def _copy_report_app_assets(output_dir: Path) -> bool:
     return True
 
 
-def _react_report_html(payload: dict[str, object]) -> str | None:
+def _react_report_html(data_json: str) -> str | None:
     index_path = _REPORT_APP_BUILD_DIR / "index.html"
     if not index_path.exists():
         return None
     template = index_path.read_text(encoding="utf-8")
-    data_json = json.dumps(payload, ensure_ascii=False).replace('<', '\\u003c')
+    data_json = data_json.replace('<', '\\u003c')
     data_script = (
         '<script id="trace-report-data">'
         f"window.__TRACE_REPORT_DATA__={json.dumps(data_json, ensure_ascii=False).replace('<', r'\u003c')};"
@@ -1626,6 +1626,8 @@ def write_diagnostic_report(
         output_dir = pharmacy_directory(reports_dir(), payload)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Un seul encodage compact sert au JSON et à la page ; l'indentation impose l'encodeur Python, bien plus lent.
+    data_json = json.dumps(payload, ensure_ascii=False)
     base_stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
     number = 0
     while True:
@@ -1637,11 +1639,11 @@ def write_diagnostic_report(
             continue
         try:
             with data_path.open('x', encoding='utf-8') as output:
-                json.dump(payload, output, ensure_ascii=False, indent=2)
+                output.write(data_json)
             break
         except FileExistsError:
             number += 1
-    html_text = _react_report_html(payload) if _copy_report_app_assets(output_dir) else None
+    html_text = _react_report_html(data_json) if _copy_report_app_assets(output_dir) else None
     if not html_text:
         html_text = build_diagnostic_report_html(incidents, frames=frames, payload=payload)
     output_path.write_text(html_text, encoding="utf-8")

@@ -38,7 +38,8 @@ class CB1Attempts:
             self.finish('incoming')
             return
         history = _HIST.search(raw) if 'CB1:' in raw and 'Hist_LectCB' in raw else None
-        if _LAUNCH.search(raw) or (self.active is None and (
+        reader = 'idcb1:' in raw.lower()
+        if (reader and _LAUNCH.search(raw)) or (self.active is None and (
                 'idCB1:' in raw or (history and history[1] == '1'))):
             self._new(line, tick)
         elif history and self.active and self.active['result']:
@@ -68,7 +69,7 @@ class CB1Attempts:
             self.finish('transferred')
         if history and history[1] == '1':
             attempt['count'], attempt['read'] = int(history[2]), proof
-        if _MULTIPLE.search(raw):
+        if reader and _MULTIPLE.search(raw):
             attempt['multiple'] = proof
         if 'idCB1:' in raw and '-->' in raw and (result := _RESULT.search(raw)):
             if result[1] == '1':

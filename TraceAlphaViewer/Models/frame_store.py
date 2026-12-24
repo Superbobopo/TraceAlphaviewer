@@ -6,6 +6,7 @@ from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import fields
+from itertools import groupby
 from pathlib import Path
 import marshal
 import pickle
@@ -57,11 +58,13 @@ def _restore_record(cls, names, values):
     return record
 
 
-def _unpack_parser_block(payload):
+def _unpack_parser_block(payload, positions=None):
+    """Restaure tout le bloc, ou seulement les positions demandées ; les autres restent brutes."""
     frames = marshal.loads(payload)
     if not isinstance(frames, list):
         raise ValueError('Liste de frames invalide')
-    for position, row in enumerate(frames):
+    for position in range(len(frames)) if positions is None else positions:
+        row = frames[position]
         if not isinstance(row, list) or len(row) != len(_FRAME_FIELDS):
             raise ValueError('Champs incomplets dans la frame')
         for index in _BOX_INDEXES:
@@ -257,31 +260,36 @@ class FrameStore(Sequence[MachineState]):
             raise OSError('Le stockage de la trace est ferme')
         block = index // BLOCK_SIZE
         if block not in self._cache:
-            self.cache_misses += 1
-            try:
-                offset = self._offsets[block]
-                self._file.seek(offset)
-                if self._parser_frames:
-                    end = self._offsets[block + 1] if block + 1 < len(self._offsets) else self._file_size
-                    if not offset < end <= self._file_size:
-                        raise ValueError('Position du bloc hors du fichier de frames')
-                    payload = self._file.read(end - offset)
-                    if len(payload) != end - offset:
-                        raise EOFError('Bloc de frames tronqué')
-                    frames = _unpack_parser_block(payload)
-                else:
-                    frames = pickle.load(self._file)
-                expected = min(BLOCK_SIZE, len(self) - block * BLOCK_SIZE)
-                if len(frames) != expected:
-                    raise ValueError('Bloc de frames incomplet')
-            except (EOFError, pickle.UnpicklingError, ValueError, TypeError) as exc:
-                raise OSError('Impossible de lire les frames de la trace') from exc
-            self._cache[block] = frames
+            self._cache[block] = self._read_block(block)
         else:
             self.cache_hits += 1
         self._cache.move_to_end(block)
         self._trim_cache()
         return self._cache[block][index % BLOCK_SIZE]
+
+    def _read_block(self, block, positions=None):
+        if self._file.closed:
+            raise OSError('Le stockage de la trace est ferme')
+        self.cache_misses += 1
+        try:
+            offset = self._offsets[block]
+            self._file.seek(offset)
+            if self._parser_frames:
+                end = self._offsets[block + 1] if block + 1 < len(self._offsets) else self._file_size
+                if not offset < end <= self._file_size:
+                    raise ValueError('Position du bloc hors du fichier de frames')
+                payload = self._file.read(end - offset)
+                if len(payload) != end - offset:
+                    raise EOFError('Bloc de frames tronqué')
+                frames = _unpack_parser_block(payload, positions)
+            else:
+                frames = pickle.load(self._file)
+            expected = min(BLOCK_SIZE, len(self) - block * BLOCK_SIZE)
+            if len(frames) != expected:
+                raise ValueError('Bloc de frames incomplet')
+        except (EOFError, pickle.UnpicklingError, ValueError, TypeError, IndexError) as exc:
+            raise OSError('Impossible de lire les frames de la trace') from exc
+        return frames
 
     def _trim_cache(self, extra_limit=None):
         if len(self._cache) <= CACHE_BLOCKS:
@@ -359,8 +367,15 @@ class FrameStore(Sequence[MachineState]):
         """Lire une fois les frames utiles, dans l'ordre des blocs."""
         indices = {self.frame_index_for_line(line) for line in lines
                    if len(self) and line >= 1}
-        for index in sorted(indices):
-            yield self[index]
+        for block, group in groupby(sorted(indices), key=lambda index: index // BLOCK_SIZE):
+            positions = [index % BLOCK_SIZE for index in group]
+            with self._cache_lock:
+                frames = self._cache.get(block)
+                if frames is None:
+                    # Bloc partiel : ne jamais le ranger dans le cache des frames complètes.
+                    frames = self._read_block(block, positions)
+            for position in positions:
+                yield frames[position]
 
     def read_measurements(self):
         from Models.measurement_analysis import analyze_measurements

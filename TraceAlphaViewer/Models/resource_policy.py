@@ -14,6 +14,8 @@ GIB = 1024 ** 3
 FILE_OVERLAP_MIN_BYTES = 16 * MIB
 QUALIFIED_FILE_MIN_BYTES = FILE_OVERLAP_MIN_BYTES
 QUALIFIED_FOLDER_WORKERS = 4
+# Le rapport se prépare en arrière-plan : il laisse toujours une place aux autres traces.
+QUALIFIED_REPORT_WORKERS = 3
 
 
 @dataclass(frozen=True)
@@ -74,7 +76,9 @@ def _file_overlap(resources, budget, size):
 
 def execution_policy(resources, budget, mode='file', size=0, candidate=False):
     maximum = cpu_limit(resources)
-    if mode not in ('file', 'folder_group'):
+    if mode == 'report':
+        maximum = min(maximum, QUALIFIED_REPORT_WORKERS)
+    elif mode not in ('file', 'folder_group'):
         maximum = 1
     if not candidate:
         if mode == 'file' and (QUALIFIED_FILE_MIN_BYTES is None or size < QUALIFIED_FILE_MIN_BYTES):

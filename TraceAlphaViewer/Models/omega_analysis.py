@@ -212,22 +212,40 @@ def _omega_source(path, name):
             inventory[epoch, int(added[2])].append((len(events), tick, added[1]))
         if 'dimensions (lxHxL) correctes' in raw and (decision := _MEASURE_OK.search(raw)):
             decisions.append((tuple(map(int, decision.groups())), tick, _observation(name, line, tick, raw)))
-        if _FOLLOWUP_ERROR.search(raw):
+        # Un mot obligatoire en minuscules évite deux expressions coûteuses sur chaque ligne.
+        lower = raw.lower()
+        if ('placement' in lower or 'mouvement' in lower or 'positionnement' in lower) and _FOLLOWUP_ERROR.search(raw):
             movement.append((line, raw, tick, epoch))
-        if _PUT_ERROR.search(raw) or any(part in raw for part in (
-                'T5-DEL-PACK', _GRIPPER_LOAD, 'ajout d', 'GRIPPER ', 'rep =',
-                'rep=', '(PUTE)', _GRIPPER_CONTENT, 'sortie ', 'Rejet-T-Alpha', _ROBOT_RETURN,
-                'mm de boite(s) vu', 'Aucune boite vue par la fonction EMPTY', 'SAE:demande mesure',
-                'dimensions de la boite sur le gripper', 'dimensions (lxHxL) correctes',
-                _TURN_OK, _TURN_ERROR, 'OUVERTURE DE LA TRACE', 'FERMETURE DE LA TRACE')):
+        # Tests dépliés : cette condition est évaluée sur plus d'un million de lignes.
+        if ('rep =' in raw or 'rep=' in raw or 'GRIPPER ' in raw or 'sortie ' in raw or 'ajout d' in raw
+                or 'T5-DEL-PACK' in raw or '(PUTE)' in raw or _GRIPPER_LOAD in raw or _GRIPPER_CONTENT in raw
+                or 'Rejet-T-Alpha' in raw or _ROBOT_RETURN in raw or 'mm de boite(s) vu' in raw
+                or 'Aucune boite vue par la fonction EMPTY' in raw or 'SAE:demande mesure' in raw
+                or 'dimensions de la boite sur le gripper' in raw or 'dimensions (lxHxL) correctes' in raw
+                or _TURN_OK in raw or _TURN_ERROR in raw
+                or 'OUVERTURE DE LA TRACE' in raw or 'FERMETURE DE LA TRACE' in raw
+                or ('pute' in lower or 'puta' in lower) and _PUT_ERROR.search(raw)):
             events.append((line, raw, tick, epoch))
-        elif picks and picks[-1]['epoch'] == epoch and ('mesure' in raw.lower() or 'dimension' in raw.lower()):
+        elif picks and picks[-1]['epoch'] == epoch and ('mesure' in lower or 'dimension' in lower):
             # Ne pas intercaler ces observations entre une commande et son acquittement.
             for kind in ('dimensions', 'measure_failed'):
                 if _RETURN_REASONS[kind].search(raw):
                     picks[-1].setdefault('measure_issues', []).append((len(events), kind, (line, raw, tick)))
                     break
     return events, picks, inventory, pickup_positions, decisions, movement
+
+
+def read_companion(path, name):
+    """Lit un fichier Oméga : état de la source, événements et suivi du gripper."""
+    try:
+        before = _source_stat(path)
+        data = _omega_source(path, name)
+        if _source_stat(path) != before:
+            return 'changed', None, None
+    except OSError:
+        return 'unreadable', None, None
+    # Sans prise, ce fichier ne peut rejoindre aucun passage Alpha.
+    return ('read', data, _track_gripper(data)) if data[1] else ('read', None, None)
 
 
 def _pick_key(row):
@@ -249,7 +267,7 @@ def _command_end(rows, index, stop):
     epoch = rows[index][3]
     for position in range(index + 1, stop):
         _, text, tick, region = rows[position]
-        if (region != epoch or _OTHER_COMMAND.search(text) and not _PUT_ERROR.search(text)
+        if (region != epoch or 'GRIPPER' in text and _OTHER_COMMAND.search(text) and not _PUT_ERROR.search(text)
                 or _GRIPPER_LOAD in text or _ROBOT_RETURN in text or _EMPTY.search(text)
                 or start is not None and tick is not None and tick - start > _COMMAND_WINDOW):
             return position
@@ -287,7 +305,8 @@ def _track_gripper(data):
             previous_epoch = epoch
         if _GRIPPER_LOAD in raw:
             loaded = {int(id_b): cip for id_b, cip in _LOAD.findall(raw)}
-        if get := _GET.search(raw):
+        lower = raw.lower()
+        if 'gripper get' in lower and (get := _GET.search(raw)):
             reply = _command_reply(rows, index, len(rows))
             if reply is None or not _ACK.search(rows[reply][1]) or len(loaded) != int(get[1]):
                 carried.clear()
@@ -308,13 +327,13 @@ def _track_gripper(data):
             if tick is not None and box[0] == pick['loaded'].get(pick['id_b']):
                 anchors[pick['id_b']] = pick
                 pickups[index] = [box[1], box[2]]
-        if added := _STOCK.search(raw):
+        if 'ajout d' in lower and (added := _STOCK.search(raw)):
             id_b = int(added[2])
             anchor = anchors.pop(id_b, None)
             if anchor and tick is not None and tick >= anchor['tick']:
                 deposits[anchor['index']] = 'stored', added[1], 'stock', [index], None
             carried.pop(id_b, None)
-        if (command := _OTHER_COMMAND.search(raw)) and not _PUT_ERROR.search(raw):
+        if 'GRIPPER' in raw and (command := _OTHER_COMMAND.search(raw)) and not _PUT_ERROR.search(raw):
             if command[1] not in ('GET', 'MT', 'IDENTIFYPACK') and not _FOLLOWUP_COMMAND.search(raw):
                 carried.clear()
                 anchors.clear()
@@ -704,12 +723,20 @@ def _repass_chains(picks, readings, returned_count):
                 unknown_examples=[_repass_step(pick, pick['reading']) for pick in unknown[:_PROOF_LIMIT]]), successors
 
 
-def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True):
+def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True, reading=None):
     from Models.trace_archive import archive_root
     """Conserve tous les retours Alpha et des exemples bornés pour les autres issues."""
     companions = list(_companion_files(sources, manual_paths))
     if not companions and not include_alpha_only:
         return None
+    companion_names = Counter(path.name.casefold() for path, _ in companions)
+    named = []
+    for path, _ in companions:
+        root = archive_root(path) if companion_names[path.name.casefold()] > 1 else None
+        named.append((path, path.relative_to(root).as_posix() if root else path.name))
+    if reading is not None:
+        # Les auxiliaires avancent pendant la lecture de la trace Alpha.
+        reading.start(named)
     picks, measurements, limits, decisions, readings = [], [], [], [], []
     pick_sources = []
     issues = []
@@ -740,21 +767,17 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True):
     for pick in picks:
         alpha_by_key[_pick_key(pick)].append(pick)
     matches, files = defaultdict(list), []
-    companion_names = Counter(path.name.casefold() for path, _ in companions)
-    for path, manual in companions:
-        root = archive_root(path) if companion_names[path.name.casefold()] > 1 else None
-        name = path.relative_to(root).as_posix() if root else path.name
-        try:
-            before = _source_stat(path)
-            data = _omega_source(path, name)
-            if _source_stat(path) != before:
-                issues.append(f'Source Oméga modifiée pendant la lecture : {path.name}')
-                continue
-        except OSError:
+    contents = (reading.results() if reading is not None else
+                (read_companion(path, name) for path, name in named))
+    for (path, manual), (_, name), (state, data, tracked_gripper) in zip(companions, named, contents):
+        if state == 'changed':
+            issues.append(f'Source Oméga modifiée pendant la lecture : {path.name}')
+            continue
+        if state == 'unreadable':
             issues.append(f'Source Oméga illisible : {path.name}')
             continue
         pairings = []
-        for order, pick in enumerate(data[1]):
+        for order, pick in enumerate(data[1] if data else ()):
             candidates = _candidates(alpha_by_key, pick)
             if len(candidates) == 1:
                 pairings.append((order, pick, candidates[0]))
@@ -764,7 +787,6 @@ def analyze_rangements(sources, manual_paths=(), *, include_alpha_only=True):
             if manual:
                 issues.append(f'Aucune prise Alpha retrouvée dans {path.name}')
             continue
-        tracked_gripper = _track_gripper(data)
         for order, pick, alpha in pairings:
             if alpha['channel'] is None:
                 alpha.setdefault('observed_channels', set()).add(pick['channel'])

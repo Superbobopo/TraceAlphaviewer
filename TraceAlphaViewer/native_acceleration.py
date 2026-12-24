@@ -16,6 +16,8 @@ MODULES = (
     'Models.identification_analysis', 'Models.trace_calendar', 'Models.robot_drain',
     'Models.c2_analysis', 'Models.c5_analysis', 'Models.trace_observations',
     'Models.t5_drive_analysis', 'Models.diagnostic', 'Models.diagnostic_parallel',
+    'Models.robot_trace', 'Models.camera_attempts', 'Models.alpha_repasses', 'Models.alpha_storage',
+    'Models.omega_analysis',
 )
 CYTHON_VERSION = '3.3.0'
 ZIG_VERSION = '0.16.0'

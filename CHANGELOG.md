@@ -1,5 +1,19 @@
 # Journal des interventions
 
+## 2026-12-24 — Rapport web généré trois fois plus vite
+
+Sur une récupération avec une trace Alpha de 85 Mo, quatorze traces Oméga (188 Mo) et la base, la génération passe de 41 à 13 secondes environ, sans changement de contenu :
+
+- l’horodatage n’est relu que lorsque la seconde change ;
+- les expressions coûteuses de l’analyse Oméga et des essais CB1 ne s’exécutent que si un mot obligatoire est présent ;
+- les preuves sont lues sans reconstruire toutes les frames de leur bloc ;
+- le rapport est encodé une seule fois, et son JSON n’est plus indenté ;
+- la base de l’Alpha est lue pendant l’analyse Oméga ;
+- cinq modules de lecture du rapport rejoignent le lot Cython ;
+- à partir de 16 Mo de traces Oméga, jusqu’à deux processus auxiliaires aident à les lire. Le rapport occupe alors trois des quatre places communes : une trace ouverte au même moment peut se charger plus lentement.
+
+Contrôles réussis : résultats identiques avant et après sur 343 traces (horodatage), 29 traces avec Oméga, 12 avec base et 32 traces Alpha seules, rapport complet identique hors date de génération ; les 70 validateurs applicables, dont quatre nouveaux tests dans `validate_report_preparation`. EXE reconstruit (2026.12.24.1322) et validé par `validate_exe.py` : le même rapport passe de 41 à 13 secondes avec lui.
+
 ## 2026-12-24 — Suivi Oméga plus lisible
 
 Le volet ouvert depuis l’anneau « Prise par Oméga » est refait. Il empilait des cadres sans dire de quelle boîte il s’agissait et affichait dix prises sous un compteur de 76 sans le signaler. L’anneau est inchangé.

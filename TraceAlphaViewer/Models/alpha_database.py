@@ -231,21 +231,25 @@ class TraceIndex:
         self.anchors.sort()
 
     def _read(self, path, offset, wanted, messages):
-        first = last = anchor = None
+        first = last = anchor = previous = None
+        searched = False
         try:
             for line, raw, tick, _ in dated_rows(path):
                 if tick is None:
                     continue
                 second = tick // 10
-                if first is None or second < first:
-                    first = second
+                if second != previous:
+                    previous = second
+                    if first is None or second < first:
+                        first = second
+                    if anchor is None or second - anchor >= _ANCHOR_SECONDS:
+                        anchor = second
+                        self.anchors.append((second, offset + line))
+                    if searched := second in wanted:
+                        self.near.setdefault(second, offset + line)
                 if last is None or second >= last:
                     last, end = second, offset + line
-                if anchor is None or second - anchor >= _ANCHOR_SECONDS:
-                    anchor = second
-                    self.anchors.append((second, offset + line))
-                if second in wanted:
-                    self.near.setdefault(second, offset + line)
+                if searched:
                     for code, text in messages:
                         if text in raw:
                             self.machine[code].append((second, offset + line))
